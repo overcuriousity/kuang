@@ -11,6 +11,7 @@ use crate::store::changes::{Area, Change, Kind, MergedInto, Undone};
 use crate::store::harvests::Unread;
 use crate::store::index::{IndexStatus, MessageFilter};
 use crate::store::memories::{Added, FoundIn, Learned, Memory, MemoryFilter, MemoryState, NewMemory, Source};
+use crate::store::origins::{self, Origin, TakenBack};
 use crate::store::shown::Given;
 use crate::store::skills::{AddedVersion, NewVersion, Reader, Skill, SkillFilter, SkillVersion, VersionState};
 use crate::store::{Moved, Strictness, Task, text_before};
@@ -300,6 +301,29 @@ impl Service {
         };
         let change = self.parts.store.changed_after(Kind::Memory, memory.id, before).await?;
         Ok(SavedMemory { memory, is_known, instead_of: None, change })
+    }
+
+    /// Takes back all that came from a page, a file or a run, and nothing else, and says what had to stay. What is taken back
+    /// is not learned again while the page or the file says the same. Refused with a sentence when no run is known to have
+    /// had it.
+    pub async fn undo_from(&self, user: &User, origin: &Origin) -> Result<TakenBack, Error> {
+        self.check_owner(user)?;
+        let ServiceParts { store, settings, redactor, engine, .. } = &*self.parts;
+        let workspace = engine.toolbox().workspace();
+        let origin = match origin {
+            Origin::Page(address) => {
+                let address = origins::page_address(address).ok_or_else(|| {
+                    unprocessable("This is no full address. Give it with https:// in front.".to_owned())
+                })?;
+                Origin::Page(redactor.clean(&address))
+            }
+            Origin::File(path) if path.trim().is_empty() => {
+                return Err(unprocessable("Give the path of a file in the workspace.".to_owned()));
+            }
+            Origin::File(path) => Origin::File(redactor.clean(path.trim())),
+            Origin::Run(run) => Origin::Run(*run),
+        };
+        store.undo_from(&origin, workspace, OffsetDateTime::now_utc(), &settings.timezone).await
     }
 
     /// Gives the change. A conflict when the memory is not in a state for that.

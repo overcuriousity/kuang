@@ -23,6 +23,7 @@ pub mod memories;
 mod messages;
 mod missed;
 mod nights;
+pub mod origins;
 mod outbox;
 mod pairs;
 mod purged;

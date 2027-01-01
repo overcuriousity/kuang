@@ -120,6 +120,7 @@ impl Store {
                                 OR p.id = (SELECT skill_id FROM skill_versions WHERE id = f.version_id)))
                  FROM drafts f JOIN draft_runs d ON d.draft_id = f.id
                  WHERE julianday(f.created_at) >= julianday(?2)
+                   AND NOT EXISTS (SELECT 1 FROM unlearned_runs WHERE run_id = d.run_id)
                    -- `skip_draft`: about these, nobody has said anything that would hold for others.
                    AND NOT (f.status = 'failed' AND f.tries = 0)
                    -- Work that does not seem to come again may do so. Then it is judged once more.
@@ -131,6 +132,7 @@ impl Store {
                  SELECT id, FALSE, NULL FROM runs r
                  WHERE verdict = 'met' AND status = 'done' AND julianday(ended_at) >= julianday(?2)
                    AND NOT EXISTS (SELECT 1 FROM draft_runs WHERE run_id = r.id)
+                   AND NOT EXISTS (SELECT 1 FROM unlearned_runs WHERE run_id = r.id)
                    AND NOT EXISTS (SELECT 1 FROM doubtful_runs WHERE id = r.id)
                    AND NOT EXISTS (SELECT 1 FROM skill_reads x JOIN skill_versions v ON v.id = x.version_id
                                    JOIN skills s ON s.id = v.skill_id
@@ -410,7 +412,7 @@ async fn stands(db: &mut SqliteConnection, group: &Group) -> Result<bool, Error>
     let free = sqlx::query_scalar!(
         r#"SELECT COUNT(*) AS "count!: i64" FROM confirmed_runs r LEFT JOIN draft_runs d ON d.run_id = r.id
            WHERE r.id IN (SELECT value FROM json_each(?1)) AND NOT EXISTS (SELECT 1 FROM doubtful_runs WHERE id = r.id)
-             AND r.username = ?3 COLLATE NOCASE AND d.draft_id IS ?2
+             AND NOT EXISTS (SELECT 1 FROM unlearned_runs WHERE run_id = r.id) AND r.username = ?3 COLLATE NOCASE AND d.draft_id IS ?2
              AND (?2 IS NULL OR EXISTS (SELECT 1 FROM drafts WHERE id = ?2 AND status = 'trying'))"#,
         runs,
         group.draft,

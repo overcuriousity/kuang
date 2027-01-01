@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO unlearned_runs (run_id, said) VALUES (?1, ?2) ON CONFLICT (run_id) DO UPDATE SET said = said OR ?2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "743630627f374d829b425195eab1f46cf2161fd51dc47e6f5b26c8d2a425423d"
+}

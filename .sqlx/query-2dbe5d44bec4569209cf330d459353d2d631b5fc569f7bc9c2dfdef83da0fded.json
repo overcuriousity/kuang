@@ -1,0 +1,90 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT s.id AS \"id!\", a.change_id AS \"change!: i64\", a.created_at AS \"created_at: OffsetDateTime\", a.act,\n                  a.measured ->> 'good' AS \"good!: f64\", a.measured ->> 'bad' AS \"bad!: f64\",\n                  a.measured ->> 'good_without' AS \"good_without!: f64\", a.measured ->> 'bad_without' AS \"bad_without!: f64\"\n           FROM stricter s JOIN acts a ON a.loop = 'sources' AND a.item = s.id\n           WHERE s.source = ? AND a.change_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM changes WHERE undoes = a.change_id)\n           ORDER BY a.id DESC LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "stricter",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "change!: i64",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "acts",
+            "name": "change_id"
+          }
+        }
+      },
+      {
+        "name": "created_at: OffsetDateTime",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "acts",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "name": "act",
+        "ordinal": 3,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "acts",
+            "name": "act"
+          }
+        }
+      },
+      {
+        "name": "good!: f64",
+        "ordinal": 4,
+        "type_info": "Null",
+        "origin": "Expression"
+      },
+      {
+        "name": "bad!: f64",
+        "ordinal": 5,
+        "type_info": "Null",
+        "origin": "Expression"
+      },
+      {
+        "name": "good_without!: f64",
+        "ordinal": 6,
+        "type_info": "Null",
+        "origin": "Expression"
+      },
+      {
+        "name": "bad_without!: f64",
+        "ordinal": 7,
+        "type_info": "Null",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      true,
+      false,
+      false,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "2dbe5d44bec4569209cf330d459353d2d631b5fc569f7bc9c2dfdef83da0fded"
+}

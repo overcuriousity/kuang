@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT address AS \"address!: String\" FROM readings WHERE kind = 'file'\n           UNION SELECT workspace_path FROM files WHERE workspace_path IS NOT NULL AND message_id IS NOT NULL",
+  "describe": {
+    "columns": [
+      {
+        "name": "address!: String",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "readings",
+            "name": "address"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "2b4eb8119793398ef68066f07384bcda241889941cdfab9e8b5628c4e4467cc6"
+}

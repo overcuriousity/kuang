@@ -12,6 +12,7 @@ use kuang::engine::scope::Scope;
 use kuang::files::Files;
 use kuang::llm::Pool;
 use kuang::memory::search::Search;
+use kuang::store::Origin;
 use kuang::tools::redact::Redactor;
 use kuang::tools::{Caller, ToolOutput, Toolbox};
 use serde_json::Value;
@@ -58,7 +59,19 @@ impl Tools {
     /// `outside`: whether the run has seen outside content before this call.
     pub async fn run_after(&self, outside: bool, name: &str, args: Value) -> ToolOutput {
         let caller = Caller { outside, ..self.owner() };
+        if matches!(name, "read_file" | "fetch_url") {
+            self.has_run(caller.run).await;
+        }
         self.toolbox.run(name, args.as_object().unwrap(), caller, &CancellationToken::new()).await
+    }
+
+    /// What is read is saved with the run.
+    async fn has_run(&self, run: i64) {
+        let thread = self.store.store.thread(self.store.user, Some("tools"), Origin::Web).await.unwrap().id;
+        let sql =
+            "INSERT OR IGNORE INTO runs (id, thread_id, kind, status, created_at) VALUES (?, ?, 'chat', 'running', ?)";
+        let now = OffsetDateTime::now_utc();
+        sqlx::query(sql).bind(run).bind(thread).bind(now).execute(&self.store.pool).await.unwrap();
     }
 
     /// A call of the owner's chat.

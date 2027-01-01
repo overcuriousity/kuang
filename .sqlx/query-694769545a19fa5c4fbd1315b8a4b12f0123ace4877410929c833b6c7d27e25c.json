@@ -1,0 +1,28 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT COALESCE(SUM(verdict = 'met'), 0) AS \"good!: f64\", COALESCE(SUM(verdict = 'not_met'), 0) AS \"bad!: f64\"\n           FROM runs WHERE julianday(ended_at) <= julianday(?1) AND id IN (\n             SELECT run_id FROM shown WHERE kind = 'memory' AND could_be_withheld AND NOT withheld\n               AND item IN (SELECT value FROM json_each(?2)))",
+  "describe": {
+    "columns": [
+      {
+        "name": "good!: f64",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "bad!: f64",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "694769545a19fa5c4fbd1315b8a4b12f0123ace4877410929c833b6c7d27e25c"
+}

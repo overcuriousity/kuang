@@ -217,12 +217,19 @@ impl Store {
         }))
     }
 
-    /// The answers that a correction has replaced stay in the stretch without their text, because it can end with one.
+    /// Those of runs from which the owner has taken everything back, and the answers that a correction has replaced stay in the stretch without their text, because it can end with one.
     async fn leave_out_replaced(&self, messages: &mut [Message]) -> Result<(), Error> {
         let answers: Vec<i64> =
             messages.iter().filter(|message| message.role == Role::Assistant).map(|message| message.id).collect();
         let replaced = self.taken_back(&answers).await?;
-        for message in messages.iter_mut().filter(|message| replaced.contains(&message.id)) {
+        let runs = Json(messages.iter().map(|message| message.run_id).collect::<Vec<_>>());
+        let unlearned = sqlx::query_scalar!(
+            r#"SELECT run_id AS "run!" FROM unlearned_runs WHERE said AND run_id IN (SELECT value FROM json_each(?))"#,
+            runs
+        );
+        let unlearned = unlearned.fetch_all(&self.pool).await?;
+        let is_left_out = |message: &Message| replaced.contains(&message.id) || unlearned.contains(&message.run_id);
+        for message in messages.iter_mut().filter(|message| is_left_out(message)) {
             message.content.clear();
             message.outside = false;
         }

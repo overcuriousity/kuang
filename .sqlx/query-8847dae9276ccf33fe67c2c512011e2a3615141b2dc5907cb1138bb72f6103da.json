@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT asked_run, created_at AS \"created_at: OffsetDateTime\" FROM tasks WHERE id = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "asked_run",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "asked_run"
+          }
+        }
+      },
+      {
+        "name": "created_at: OffsetDateTime",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "created_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      true,
+      false
+    ]
+  },
+  "hash": "8847dae9276ccf33fe67c2c512011e2a3615141b2dc5907cb1138bb72f6103da"
+}

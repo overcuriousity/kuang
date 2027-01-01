@@ -77,6 +77,9 @@ impl Toolbox {
             quote,
             asked: Some(Asked { run: caller.run, message: caller.message, call: caller.call.to_owned() }),
         };
+        if !memory.stated {
+            self.check_not_taken_back(caller).await?;
+        }
         let added = if caller.is_approved {
             self.store.add_approved_memory(memory, now).await?
         } else {

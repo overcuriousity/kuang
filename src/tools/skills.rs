@@ -63,6 +63,7 @@ impl Toolbox {
     }
 
     async fn save_skill(&self, text: SkillText, caller: Caller<'_>) -> Result<String, Refusal> {
+        self.check_not_taken_back(caller).await?;
         let judged = if caller.outside && !caller.is_approved {
             self.is_planted(&text.whole(), &self.view(caller.run).await?).await
         } else {

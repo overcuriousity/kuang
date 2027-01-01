@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT f.report_run AS \"run!: i64\", r.ended_at AS \"ended_at: OffsetDateTime\"\n               FROM workers w JOIN workflows f ON f.id = w.workflow_id JOIN runs r ON r.id = w.run_id\n               WHERE w.run_id = ? AND f.report_run IS NOT NULL",
+  "describe": {
+    "columns": [
+      {
+        "name": "run!: i64",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "workflows",
+            "name": "report_run"
+          }
+        }
+      },
+      {
+        "name": "ended_at: OffsetDateTime",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "ended_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      true,
+      true
+    ]
+  },
+  "hash": "b429321e78bb3fa3173ee06e44421c41cf36d5536a2ef70af57058cced68e1d5"
+}

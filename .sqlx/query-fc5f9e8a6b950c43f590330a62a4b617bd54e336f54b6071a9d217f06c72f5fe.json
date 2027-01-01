@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT r.id AS \"id!\" FROM runs o JOIN runs r ON r.thread_id = o.thread_id AND r.id > o.id\n               WHERE o.id = ?1 AND r.kind <> 'notice' AND r.id < COALESCE((\n                 SELECT MIN(n.id) FROM runs n WHERE n.thread_id = o.thread_id AND n.id > o.id AND n.kind = 'chat' AND n.hops = 0\n                   AND (SELECT hidden FROM messages WHERE run_id = n.id ORDER BY id LIMIT 1)), r.id + 1)",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "fc5f9e8a6b950c43f590330a62a4b617bd54e336f54b6071a9d217f06c72f5fe"
+}

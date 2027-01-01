@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT COUNT(*) AS \"count!: i64\" FROM confirmed_runs r LEFT JOIN draft_runs d ON d.run_id = r.id\n           WHERE r.id IN (SELECT value FROM json_each(?1)) AND NOT EXISTS (SELECT 1 FROM doubtful_runs WHERE id = r.id)\n             AND NOT EXISTS (SELECT 1 FROM unlearned_runs WHERE run_id = r.id) AND r.username = ?3 COLLATE NOCASE AND d.draft_id IS ?2\n             AND (?2 IS NULL OR EXISTS (SELECT 1 FROM drafts WHERE id = ?2 AND status = 'trying'))",
+  "describe": {
+    "columns": [
+      {
+        "name": "count!: i64",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "6143996b70c48674163dcfcef0e8fe2525dd01929a4b5cb859500e97c32dad56"
+}

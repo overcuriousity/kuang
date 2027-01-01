@@ -422,7 +422,12 @@ async fn merges_into(db: &mut SqliteConnection, memories: &[i64]) -> Result<Vec<
 }
 
 /// As [`Store::undo`], within a transaction that is to be dropped when it is refused.
-async fn undo(db: &mut SqliteConnection, change: i64, now: OffsetDateTime, timezone: &str) -> Result<Undone, Error> {
+pub(super) async fn undo(
+    db: &mut SqliteConnection,
+    change: i64,
+    now: OffsetDateTime,
+    timezone: &str,
+) -> Result<Undone, Error> {
     let changed = items(db, change).await?;
     if changed.is_empty() {
         return Ok(Undone::NotUndoable);

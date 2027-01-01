@@ -446,6 +446,7 @@ impl Toolbox {
             return Ok(None);
         }
         let Some(work) = self.effect(asked, thread, caller.said_at).await?.work() else { return Ok(None) };
+        self.check_not_taken_back(caller).await?;
         let judged = self.is_planted(&work.told(&self.timezone), &self.view(caller.run).await?).await;
         if let Some(judged) = judged.as_ref().filter(|judged| judged.decided.is_yes()) {
             let now = OffsetDateTime::now_utc();

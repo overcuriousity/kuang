@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT what AS \"what: What\", by AS \"by: Source\" FROM changes WHERE id = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "what: What",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "changes",
+            "name": "what"
+          }
+        }
+      },
+      {
+        "name": "by: Source",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "changes",
+            "name": "by"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "f813cf56ea4f75801c2d15f14e433f1d6aff22e5fabed4a5e2532d456aacf19a"
+}

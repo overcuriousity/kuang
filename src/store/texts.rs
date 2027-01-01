@@ -36,7 +36,7 @@ impl Store {
     }
 }
 
-async fn led_to(db: &mut SqliteConnection, task: &TaskRow) -> Result<Led, Error> {
+pub(super) async fn led_to(db: &mut SqliteConnection, task: &TaskRow) -> Result<Led, Error> {
     let parts = [Some(task.content_run), task.prompt.as_ref().map(|_| task.prompt_run)];
     let parts: Vec<Option<i64>> = parts.into_iter().flatten().collect();
     let work = task.work();

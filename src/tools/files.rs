@@ -7,6 +7,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{CANCELLED, MAX_CHARS, ToolOutput, Toolbox, shorten, text_arg};
 use crate::sandbox::{Finished, Op, policy};
+use crate::store::origins::{Read, file_address};
 
 const MAX_READ: u64 = 8 * 1024 * 1024;
 const SHORTENED: &str = "\n[This text is shortened; do not write it back to the file.";
@@ -15,7 +16,12 @@ const EMPTY: &str = "[This file is empty.]";
 pub(super) const TIMEOUT: Duration = Duration::from_secs(30);
 
 impl Toolbox {
-    pub(super) async fn read_file(&self, args: &Map<String, Value>, cancel: &CancellationToken) -> ToolOutput {
+    pub(super) async fn read_file(
+        &self,
+        args: &Map<String, Value>,
+        run: i64,
+        cancel: &CancellationToken,
+    ) -> ToolOutput {
         let path = text_arg(args, "path");
         let op = Op::Read { path: in_workspace(path), max_bytes: MAX_READ };
         let done = match self.sandbox.run(op, b"", TIMEOUT, cancel).await {
@@ -55,7 +61,9 @@ impl Toolbox {
         if text.is_empty() {
             text.push_str(EMPTY);
         }
-        ToolOutput { text, ok: true, outside: !clean, file: None }
+        let output = ToolOutput { text, ok: true, outside: !clean, file: None };
+        let address = self.redactor.clean(&file_address(path, self.sandbox.workspace()));
+        self.noted(output, run, Read::File, &[address], &sha256(&done.stdout)).await
     }
 
     pub(super) async fn write_file(

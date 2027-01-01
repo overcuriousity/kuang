@@ -13,8 +13,9 @@ use tokio_util::sync::CancellationToken;
 use url::{Host, Url};
 
 use super::redact::Redactor;
-use super::{CANCELLED, MAX_CHARS, ToolOutput, html, number_arg, shorten, text_arg};
+use super::{CANCELLED, MAX_CHARS, ToolOutput, html, number_arg, sha256, shorten, text_arg};
 use crate::config::Settings;
+use crate::store::origins::page_address;
 
 const TOTAL: Duration = Duration::from_secs(20);
 const MAX_BYTES: usize = 8 * 1024 * 1024;
@@ -45,8 +46,17 @@ struct Reach {
 
 struct Page {
     url: Url,
+    /// Each address on the way to it, with its own.
+    passed: Vec<Url>,
     kind: String,
     body: Vec<u8>,
+}
+
+/// What is kept of a page, so that what came of it can be taken back.
+pub(super) struct Fetched {
+    pub(super) addresses: Vec<String>,
+    /// Of all of its text.
+    pub(super) sha256: String,
 }
 
 struct Hit {
@@ -89,7 +99,7 @@ impl Web {
         args: &Map<String, Value>,
         owner: bool,
         cancel: &CancellationToken,
-    ) -> ToolOutput {
+    ) -> (ToolOutput, Option<Fetched>) {
         let max_chars = number_arg(args, "max_chars", MAX_CHARS as u64, MAX_CHARS as u64) as usize;
         let work = async {
             let url: Url = text_arg(args, "url")
@@ -98,13 +108,19 @@ impl Web {
                 .map_err(|_| "This is not a full address; call fetch_url again with one that starts with https://.")?;
             let page =
                 self.get(url, self.reach(owner), None, "text/html,application/xhtml+xml,text/plain,*/*;q=0.8").await?;
+            let clean = |url: &Url| page_address(url.as_str()).map(|address| self.redactor.clean(&address));
+            let addresses = page.passed.iter().filter_map(clean).collect();
             // Converting a large page keeps a processor busy for a moment.
             let text = tokio::task::spawn_blocking(move || page.into_text())
                 .await
                 .map_err(|_| "This page could not be read; try another address.")??;
-            Ok(shorten(&self.redactor.clean(&text), max_chars))
+            let text = self.redactor.clean(&text);
+            Ok((shorten(&text, max_chars), Fetched { addresses, sha256: sha256(text.as_bytes()) }))
         };
-        outcome(within_limits(work, FETCH_TOO_SLOW, cancel).await)
+        match within_limits(work, FETCH_TOO_SLOW, cancel).await {
+            Ok((text, fetched)) => (outcome(Ok(text)), Some(fetched)),
+            Err(sentence) => (outcome(Err(sentence)), None),
+        }
     }
 
     pub(super) async fn search_web(
@@ -171,7 +187,9 @@ impl Web {
 
     /// `trusted` is a server whose address is not checked, as long as the request stays on it.
     async fn get(&self, mut url: Url, reach: &Reach, trusted: Option<&Url>, accept: &str) -> Result<Page, String> {
+        let mut passed = Vec::new();
         for _ in 0..=MAX_REDIRECTS {
+            passed.push(url.clone());
             let client = if trusted.is_some_and(|server| server.origin() == url.origin()) {
                 &self.trusted
             } else {
@@ -204,7 +222,7 @@ impl Web {
                 }
                 body.extend_from_slice(&chunk);
             }
-            return Ok(Page { url, kind, body });
+            return Ok(Page { url, passed, kind, body });
         }
         Err(format!("This address redirects more than {MAX_REDIRECTS} times; try another one."))
     }

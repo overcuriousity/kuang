@@ -869,7 +869,10 @@ pub(super) async fn set_standing(db: &mut SqliteConnection, id: i64, standing: &
     sqlx::query!(
         "UPDATE tasks SET failures = CASE WHEN status <> 'active' AND ?1 = 'active' THEN 0 ELSE failures END,
                           status = ?1, reason = ?2, content = ?3, prompt = ?4, outside = ?5, cleared = ?6,
-                          content_run = ?7, prompt_run = ?8, counted_run = (SELECT COALESCE(MAX(id), 0) FROM runs)
+                          content_run = ?7, prompt_run = ?8, counted_run = (SELECT COALESCE(MAX(id), 0) FROM runs),
+                          ended_at = CASE WHEN status = 'deleted' AND ?1 <> 'deleted' THEN NULL ELSE ended_at END,
+                          deleted_from = CASE WHEN ?1 = 'deleted' THEN deleted_from END,
+                          deleted_at = CASE WHEN ?1 = 'deleted' THEN deleted_at END
          WHERE id = ?9",
         status,
         reason,
