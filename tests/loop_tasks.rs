@@ -723,3 +723,22 @@ async fn runs_that_were_taken_back_change_no_task() {
     l.finish().await;
     assert!(l.acts().await.is_empty());
 }
+
+/// Otherwise a judge that takes each run for a good one would let a task be rewritten for good.
+#[tokio::test]
+async fn a_success_that_only_a_poor_judge_has_seen_gives_no_further_rewrites() {
+    for (judge, expected) in [("bad w", TaskStatus::Paused), ("good w", TaskStatus::Active)] {
+        let l = Loop::new(json!({"missed_task": "rewrite", "text": NEW})).await;
+        support::is_poor(&l.f.store.pool, "bad").await;
+        let task = l.add(Some(OLD), false).await;
+        let store = &l.f.store.store;
+        for text in [NEW, "Summarise notes.md in five sentences.", "Summarise notes.md in six sentences."] {
+            l.say("text", text);
+            l.missed(task, 3).await;
+            l.finish().await;
+            let run = l.ran(task, Verdict::Unknown, false).await;
+            store.judge_run(run, VerdictSource::Model, Some(Verdict::Met), Some(judge), None, now()).await.unwrap();
+        }
+        assert_eq!(l.task(task).await.status, expected, "{judge}");
+    }
+}

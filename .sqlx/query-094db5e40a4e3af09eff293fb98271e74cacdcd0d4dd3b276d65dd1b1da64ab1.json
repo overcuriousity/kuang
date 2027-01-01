@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE stricter SET steps = ?1, since = ?2, looked_at = ?2 WHERE id = ?3",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "094db5e40a4e3af09eff293fb98271e74cacdcd0d4dd3b276d65dd1b1da64ab1"
+}

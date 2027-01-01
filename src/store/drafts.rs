@@ -147,7 +147,7 @@ impl Store {
                       w.used_until AS "used_until?: OffsetDateTime",
                       r.id IN (SELECT item FROM vectors WHERE kind = 'run' AND model = ?5)
                         AS "has_vector!: bool"
-               FROM wanted w CROSS JOIN confirmed_runs r ON r.id = w.run
+               FROM wanted w CROSS JOIN met_runs r ON r.id = w.run
                WHERE r.username = ?1 COLLATE NOCASE
                ORDER BY r.id DESC"#,
             username,
@@ -226,7 +226,6 @@ impl Store {
         let rows = sqlx::query!(
             r#"SELECT d.run_id, r.aim AS "aim?: String"
                FROM draft_runs d LEFT JOIN confirmed_runs r ON r.id = d.run_id
-                    AND NOT EXISTS (SELECT 1 FROM doubtful_runs WHERE id = d.run_id)
                     AND NOT EXISTS (SELECT 1 FROM unlearned_runs WHERE run_id = d.run_id)
                WHERE d.draft_id = ? ORDER BY d.run_id DESC"#,
             draft.id
@@ -412,7 +411,7 @@ async fn stands(db: &mut SqliteConnection, group: &Group) -> Result<bool, Error>
     let runs = ids(group);
     let free = sqlx::query_scalar!(
         r#"SELECT COUNT(*) AS "count!: i64" FROM confirmed_runs r LEFT JOIN draft_runs d ON d.run_id = r.id
-           WHERE r.id IN (SELECT value FROM json_each(?1)) AND NOT EXISTS (SELECT 1 FROM doubtful_runs WHERE id = r.id)
+           WHERE r.id IN (SELECT value FROM json_each(?1))
              AND NOT EXISTS (SELECT 1 FROM unlearned_runs WHERE run_id = r.id) AND r.username = ?3 COLLATE NOCASE AND d.draft_id IS ?2
              AND (?2 IS NULL OR EXISTS (SELECT 1 FROM drafts WHERE id = ?2 AND status = 'trying'))"#,
         runs,

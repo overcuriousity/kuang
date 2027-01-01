@@ -14,7 +14,7 @@ use kuang::store::memories::Asked;
 use kuang::store::skills::{
     AddedVersion, NewVersion, Rate, Skill, SkillFilter, SkillState, SkillVersion, VersionState, Versioned,
 };
-use kuang::store::{Origin, Store, Verdict};
+use kuang::store::{Origin, Store, Verdict, VerdictSource};
 use oc_kit::OcError;
 use serde_json::json;
 use support::{TestStore, store};
@@ -446,6 +446,26 @@ async fn only_confirmed_verdicts_count() {
     assert_eq!(skill(&t.store).await.rate, Rate { met: 0, not_met: 1 });
     t.store.choose_version(id, 1).await.unwrap();
     assert_eq!(skill(&t.store).await.rate, Rate { met: 2, not_met: 1 });
+}
+
+#[tokio::test]
+async fn the_word_of_a_judge_that_is_wrong_too_often_counts_for_no_rate() {
+    let t = store().await;
+    add(&t.store, noted("Run dumpall.")).await;
+    for (verdict, judge) in [(Verdict::Met, "bad w"), (Verdict::NotMet, "bad w"), (Verdict::Met, "good w")] {
+        let run = run(&t).await;
+        t.store.read_skill(run, NAME).await.unwrap().unwrap();
+        sqlx::query("UPDATE runs SET created_at = ? WHERE id = ?")
+            .bind(now())
+            .bind(run)
+            .execute(&t.pool)
+            .await
+            .unwrap();
+        t.store.judge_run(run, VerdictSource::Model, Some(verdict), Some(judge), None, now()).await.unwrap();
+    }
+    assert_eq!(skill(&t.store).await.rate, Rate { met: 2, not_met: 1 });
+    support::is_poor(&t.pool, "bad").await;
+    assert_eq!(skill(&t.store).await.rate, Rate { met: 1, not_met: 0 });
 }
 
 #[tokio::test]

@@ -387,6 +387,10 @@ async fn harmed(server: &Server) {
                    VALUES (?1, 'memory', ?2, 0, 1, ?3, ?3)";
         sqlx::query(sql).bind(run).bind(memory).bind(is_left_out).execute(&pool).await.unwrap();
     }
+    // A whole window has passed since the last look.
+    let begun = OffsetDateTime::now_utc() - Duration::from_secs(57 * 24 * 60 * 60);
+    let sql = "INSERT INTO stricter (source, steps, looked_at) VALUES ('harvest', 0, ?)";
+    sqlx::query(sql).bind(begun).execute(&pool).await.unwrap();
     sqlx::query("UPDATE asked_runs SET done = 1").execute(&pool).await.unwrap();
     pool.close().await;
 }

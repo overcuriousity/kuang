@@ -45,10 +45,7 @@ async fn without_anything_measured_each_loop_says_what_has_to_happen_first() {
         ("tasks", "It begins once a worker of a task is done"),
         ("judges", "rate an answer with /good or /bad"),
     ] {
-        has(
-            item(&page, &format!("loop-{name}")),
-            &["Nothing measured in the last 28 days.", first, "changed nothing yet"],
-        );
+        has(item(&page, &format!("loop-{name}")), &["Nothing measured ", first, "changed nothing yet"]);
     }
     has(&page, &["Kuang asks its judges about examples first", "None yet. One is made of work", "There was none yet."]);
     assert!(!item(&page, "loop-memories").contains('%'));
@@ -231,7 +228,7 @@ async fn a_night_that_goes_on_is_not_said_to_have_deleted_nothing() {
 }
 
 #[tokio::test]
-async fn a_source_shows_what_counts_since_its_last_step() {
+async fn a_source_shows_what_counts_since_the_last_look() {
     let g = garden().await;
     let pool = &g.a.st.pool;
     let mut runs = Vec::new();
@@ -252,15 +249,17 @@ async fn a_source_shows_what_counts_since_its_last_step() {
         shown(&g, run, memory, 0, false).await;
     }
     sqlx::query("UPDATE shown SET could_be_withheld = 1").execute(pool).await.unwrap();
-    sqlx::query("INSERT INTO stricter (source, steps, since) VALUES ('chat', 1, ?)")
-        .bind(now() - time::Duration::days(5))
+    let since = now() - time::Duration::days(5);
+    sqlx::query("INSERT INTO stricter (source, steps, since, looked_at) VALUES ('chat', 1, ?1, ?1)")
+        .bind(since)
         .execute(pool)
         .await
         .unwrap();
     has(
         item(&g.page("/loops").await, "loop-sources"),
         &[
-            "1 answers with something from there and 0 without, counted since its last step.",
+            "1 answers with something from there and 0 without. Counted since ",
+            &format!("looked at from {} on.", (since + time::Duration::days(56)).date()),
             "1 step stricter than at first",
         ],
     );

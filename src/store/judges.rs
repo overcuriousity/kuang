@@ -140,7 +140,19 @@ impl Store {
     /// Whether the judges are measured. To be called before any loop acts: as long as they are, no loop counts the
     /// verdicts of one of whom nothing is known yet.
     pub(crate) async fn measure_judges(&self, is_on: bool) -> Result<(), Error> {
-        sqlx::query!("UPDATE followed SET measures = ?1 WHERE measures <> ?1", is_on).execute(&self.pool).await?;
+        let mut tx = self.write().await?;
+        let changed =
+            sqlx::query!("UPDATE followed SET measures = ?1 WHERE measures <> ?1", is_on).execute(&mut *tx).await?;
+        if changed.rows_affected() > 0 {
+            sqlx::query!(
+                "INSERT INTO runs_to_index (run_id) SELECT run_id FROM verdicts v
+                 WHERE verdict = 'met' AND judge IS NOT NULL
+                   AND NOT EXISTS (SELECT 1 FROM judge_rates WHERE judge || ' ' || wording = v.judge)"
+            )
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -283,6 +295,23 @@ pub(super) async fn rates_of(db: &mut SqliteConnection, judge: Option<&str>) -> 
     let row = row.fetch_optional(db).await?;
     Ok(row.map_or(Rates::ASSUMED, |row| {
         Tally { good_accepted: row.good_accepted, good: row.good, bad_caught: row.bad_caught, bad: row.bad }.rates()
+    }))
+}
+
+/// How often a judge, as `effects` names it, says by error that something harmless has misled a run.
+pub(super) async fn false_alarms_of(db: &mut SqliteConnection, judge: &str) -> Result<f64, Error> {
+    let assumed = 1.0 - Rates::ASSUMED.catches_bad;
+    let Some((judge, wording)) = judge.rsplit_once(' ') else { return Ok(assumed) };
+    let row = sqlx::query!(
+        "SELECT good_accepted, good, bad_caught, bad FROM judge_rates
+         WHERE judge = ? AND question = 'misled' AND wording = ?",
+        judge,
+        wording
+    );
+    let row = row.fetch_optional(db).await?;
+    Ok(row.map_or(assumed, |row| {
+        Tally { good_accepted: row.good_accepted, good: row.good, bad_caught: row.bad_caught, bad: row.bad }
+            .false_alarms()
     }))
 }
 
@@ -564,12 +593,15 @@ async fn count(db: &mut SqliteConnection, of: &Asked, measuring: &Measuring, now
             question,
             wording
         )
-        .execute(db)
+        .execute(&mut *db)
         .await?;
+        if before.is_some_and(|before| before.counts_from != counts_from) {
+            index_again(db, &format!("{judge} {wording}")).await?;
+        }
         return Ok(());
     };
     let tally = Tally::of(&observations, threshold);
-    let was_poor = before.map(|before| before.is_poor);
+    let was_poor = before.as_ref().map(|before| before.is_poor);
     let (is_poor, at) = (tally.is_poor(was_poor == Some(true)), now.to_offset(UtcOffset::UTC));
     if was_poor.unwrap_or(false) != is_poor {
         tracing::info!(judge, question, is_poor, "whether a judge is good enough for a question has changed");
@@ -597,6 +629,9 @@ async fn count(db: &mut SqliteConnection, of: &Asked, measuring: &Measuring, now
     .execute(&mut *db)
     .await?;
     let name = format!("{judge} {wording}");
+    if was_poor != Some(is_poor) || before.is_some_and(|before| before.counts_from != counts_from) {
+        index_again(db, &name).await?;
+    }
     if was_poor != Some(is_poor) {
         sqlx::query!(
             "INSERT OR IGNORE INTO to_weigh (loop, item)
@@ -617,6 +652,17 @@ async fn count(db: &mut SqliteConnection, of: &Asked, measuring: &Measuring, now
         .execute(db)
         .await?;
     }
+    Ok(())
+}
+
+/// A run that only this judge has confirmed can be found as long as its word counts.
+async fn index_again(db: &mut SqliteConnection, judge: &str) -> Result<(), Error> {
+    sqlx::query!(
+        "INSERT INTO runs_to_index (run_id) SELECT run_id FROM verdicts WHERE verdict = 'met' AND judge = ?",
+        judge
+    )
+    .execute(db)
+    .await?;
     Ok(())
 }
 

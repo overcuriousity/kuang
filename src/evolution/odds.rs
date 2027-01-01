@@ -58,6 +58,16 @@ pub fn below(good: f64, bad: f64, line: f64) -> f64 {
     chance.clamp(0.0, 1.0)
 }
 
+/// How likely at least `hits` of so many tries are if each one is a hit with this probability.
+pub fn at_least(hits: u32, tries: u32, probability: f64) -> f64 {
+    match hits {
+        0 => 1.0,
+        hits if hits > tries => 0.0,
+        // One more hit would lie below the line: the same sum as that of the beta distribution.
+        hits => below(f64::from(hits - 1), f64::from(tries - hits), probability),
+    }
+}
+
 /// P(`b` is better than `a`), by the normal approximation of both Beta distributions.
 pub fn better(a: Counts, b: Counts) -> f64 {
     let (mean_a, variance_a) = moments(a);
@@ -178,6 +188,14 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn many_hits_are_as_unlikely_as_the_binomial_sum_says() {
+        assert_eq!((at_least(0, 7, 0.2), at_least(8, 7, 0.2), at_least(1, 7, 0.0)), (1.0, 0.0, 0.0));
+        assert!((at_least(4, 4, 0.2) - 0.0016).abs() < 1e-12);
+        assert!((at_least(1, 10, 0.1) - (1.0 - 0.9_f64.powi(10))).abs() < 1e-12);
+        assert!((at_least(2, 3, 0.5) - 0.5).abs() < 1e-12);
     }
 
     #[test]

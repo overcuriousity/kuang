@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO runs_to_index (run_id) SELECT run_id FROM verdicts WHERE verdict = 'met' AND judge = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "0268cce61db22593744499acf155c3f74573d5a5a046cfab8cb7074a13313c04"
+}

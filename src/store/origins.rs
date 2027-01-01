@@ -710,6 +710,7 @@ async fn loosen(
         r#"SELECT s.id AS "id!", a.change_id AS "change!: i64", a.created_at AS "created_at: OffsetDateTime", a.act,
                   a.measured ->> 'good' AS "good!: f64", a.measured ->> 'bad' AS "bad!: f64",
                   a.measured ->> 'good_without' AS "good_without!: f64", a.measured ->> 'bad_without' AS "bad_without!: f64",
+                  a.measured ->> 'since' AS "since: OffsetDateTime",
                   (SELECT c.created_at FROM changed x JOIN changes c ON c.id = x.change_id
                    WHERE x.kind = 'source' AND x.item = s.id AND c.id < a.change_id ORDER BY c.id DESC LIMIT 1)
                     AS "last?: OffsetDateTime"
@@ -721,8 +722,7 @@ async fn loosen(
     let Some(step) = step.fetch_optional(&mut **tx).await?.filter(|step| step.act == "stricter") else {
         return Ok(None);
     };
-    let earliest = step.created_at - Duration::days(SOURCE_DAYS.into());
-    let since = step.last.map_or(earliest, |last| last.max(earliest));
+    let since = step.since.unwrap_or(step.created_at - Duration::days(SOURCE_DAYS.into()));
     let (memories, versions) = (Json(memories), Json(versions));
     let had = sqlx::query!(
         r#"SELECT COALESCE(SUM(good), 0) AS "good!: f64", COALESCE(SUM(NOT good), 0) AS "bad!: f64" FROM (

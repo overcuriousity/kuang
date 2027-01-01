@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE stricter SET looked_at = ? WHERE source = ? AND looked_at = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "af265e5d4fed2d5932e1a9b193dcec69b0935bb13c91efc5f26387fd82c36136"
+}

@@ -3,7 +3,7 @@
 
 use serde::Serialize;
 
-use super::odds::{Counts, Rates, below, line_seen};
+use super::odds::{Counts, Rates, at_least, below, line_seen};
 
 /// What a loop does, as it is saved too.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
@@ -42,14 +42,11 @@ pub struct Measured {
 /// Acts once it is certain enough that the true share of good outcomes is below the line.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rule {
-    pub name: &'static str,
     pub line: f64,
     pub certainty: f64,
     /// Fewer uses than this say nothing yet.
     pub fewest: u32,
     pub act: Act,
-    /// How long the loop leaves the same thing alone after it has acted.
-    pub rest_hours: u32,
 }
 
 impl Rule {
@@ -73,12 +70,27 @@ impl Rule {
 }
 
 /// A memory that harms more often than it helps.
-pub const MEMORY_HARMS: Rule =
-    Rule { name: "memory_harms", line: 0.5, certainty: 0.95, fewest: 4, act: Act::Retire, rest_hours: 0 };
+pub const MEMORY_HARMS: Rule = Rule { line: 0.5, certainty: 0.95, fewest: 4, act: Act::Retire };
+
+/// How likely it may be that a judge has said only by its errors of so many runs that a memory misled them. With more, that
+/// counts for nothing. There is one look after 4 runs, 8, 16 and so on, so up to 2,047 runs all of them together are wrong
+/// about less than 5% of the memories that mislead nobody.
+pub const MISLED_BY_ERROR: f64 = 0.005;
+
+/// How many of the runs that a judge was asked about, from the first one on, are looked at for that. Looking at each new
+/// one would find a streak in nearly every memory in time.
+pub fn looked_at(asked: u32) -> u32 {
+    if asked < MEMORY_HARMS.fewest { 0 } else { 1 << asked.ilog2() }
+}
+
+/// Whether a memory has misled more of these runs than the judge would say by its errors, which it makes with this
+/// probability.
+pub fn misleads(misled: u32, looked_at: u32, false_alarms: f64) -> bool {
+    misled > 0 && at_least(misled, looked_at, false_alarms) <= MISLED_BY_ERROR
+}
 
 /// A version of a skill that fails more often than it succeeds.
-pub const SKILL_FAILS: Rule =
-    Rule { name: "skill_fails", line: 0.5, certainty: 0.95, fewest: 5, act: Act::Replace, rest_hours: 0 };
+pub const SKILL_FAILS: Rule = Rule { line: 0.5, certainty: 0.95, fewest: 5, act: Act::Replace };
 
 /// How certain it must be that an earlier version of a skill is better before it is used again.
 pub const SKILL_EARLIER_CERTAINTY: f64 = 0.8;
@@ -90,8 +102,9 @@ pub const SKILL_FAILED_REVISIONS: u32 = 2;
 pub const SKILL_FAILED_SHOWN: usize = 2;
 
 /// How certain it must be that runs with something from a source do worse, or better, than runs from which it was
-/// withheld, before the threshold for saving from that source moves.
-pub const SOURCE_CERTAINTY: f64 = 0.9;
+/// withheld, before the threshold for saving from that source moves. With six looks in a year, chance moves it in at most
+/// one year of ten.
+pub const SOURCE_CERTAINTY: f64 = 0.99;
 
 /// How far that threshold moves each time.
 pub const SOURCE_STEP: f64 = 0.1;
@@ -103,13 +116,11 @@ pub const SOURCE_MOST_STEPS: u32 = 3;
 /// With fewer runs on one of the sides there is nothing to compare.
 pub const SOURCE_FEWEST: u32 = 4;
 
-/// The runs of so many days are compared.
-pub const SOURCE_DAYS: u32 = 28;
+/// The runs of so many days are compared, once, and no run a second time. With fewer days there would be more looks, each
+/// at less. A step begins a new window too, so that enough is saved by the new threshold to be compared.
+pub const SOURCE_DAYS: u32 = 56;
 
-/// A source rests for so many days after a step, so that enough is saved by the new threshold to be compared.
-pub const SOURCE_STEP_REST_DAYS: u32 = 7;
-
-/// How often they are.
+/// How often it is seen whether a window is full.
 pub const SOURCE_REST_HOURS: u32 = 24;
 
 /// A task is paused after so many failed runs in a row.

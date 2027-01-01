@@ -311,12 +311,13 @@ async fn a_run_is_noted_once_for_each_change_of_what_counts() {
     for (source, verdict, expected) in [
         (Model, Some(Verdict::Met), 1),
         (Model, Some(Verdict::Met), 1),
-        (Owner, Some(Verdict::Met), 1),
-        (Model, Some(Verdict::NotMet), 1),
-        (Owner, None, 2),
-        (Code, Some(Verdict::Blocked), 2),
-        (Owner, Some(Verdict::Met), 3),
-        (Code, None, 3),
+        // The word of a judge may not count, and that of the owner does.
+        (Owner, Some(Verdict::Met), 2),
+        (Model, Some(Verdict::NotMet), 2),
+        (Owner, None, 3),
+        (Code, Some(Verdict::Blocked), 3),
+        (Owner, Some(Verdict::Met), 4),
+        (Code, None, 4),
     ] {
         judge(source, verdict).await;
         assert_eq!(fired(&t).await, expected, "{source:?} {verdict:?}");
@@ -326,7 +327,7 @@ async fn a_run_is_noted_once_for_each_change_of_what_counts() {
     check(&t, run, CheckAnswer::Met, None, false).await;
     answer(&t, run).await;
     assert!(t.store.end_run(run, RunStatus::Done, None).await.unwrap());
-    assert_eq!((counts(&t, run).await, fired(&t).await), ((Verdict::Unknown, None), 3));
+    assert_eq!((counts(&t, run).await, fired(&t).await), ((Verdict::Unknown, None), 4));
 }
 
 /// How many statements in this source set the verdict of a run, whatever their case, alias or line breaks.

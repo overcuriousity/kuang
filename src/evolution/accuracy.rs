@@ -52,6 +52,12 @@ impl Tally {
         Rates { accepts_good: self.good_accepted / self.good, catches_bad: self.bad_caught / self.bad }
     }
 
+    /// How often it says yes where no is right, as it has to be expected: a judge that was right about a few examples can err
+    /// all the same.
+    pub(crate) fn false_alarms(&self) -> f64 {
+        (self.bad - self.bad_caught + 1.0) / (self.bad + 2.0)
+    }
+
     /// The mean of both rates, because a judge that always says yes would otherwise seem good wherever most is good. There
     /// must be some of each.
     fn accuracy(&self) -> f64 {

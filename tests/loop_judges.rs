@@ -1334,3 +1334,44 @@ async fn no_round_reads_all_runs() {
     ];
     support::assert_plans(&queries, &["SCAN (subquery-2)", "SCAN CONSTANT ROW"]).await;
 }
+
+async fn can_be_found(f: &Fixture, run: i64) -> bool {
+    while f.store.store.index_runs("alice", 9).await.unwrap() {}
+    let sql = "SELECT COUNT(*) FROM words_runs WHERE rowid = ?";
+    sqlx::query_scalar::<_, i64>(sql).bind(run).fetch_one(&f.store.pool).await.unwrap() == 1
+}
+
+/// Its answers are kept, so they can be found once they are sound.
+#[tokio::test]
+async fn what_only_a_judge_has_confirmed_can_be_found_as_long_as_the_judge_is_good() {
+    let (f, decision, _) = judged(Way::Right, Way::Right, |_| {}).await;
+    measuring_is_on(&f).await;
+    measure(&f).await;
+    let wording = wording(&f, "answered").await;
+    let forget = async || {
+        for table in ["judge_rates", "observations"] {
+            let sql = sqlx::AssertSqlSafe(format!("DELETE FROM {table} WHERE judge = ? AND question = 'answered'"));
+            sqlx::query(sql).bind(DECISION).execute(&f.store.pool).await.unwrap();
+        }
+    };
+    forget().await;
+    let run = ended(&f).await;
+    let sql = "INSERT INTO messages (thread_id, run_id, role, content, created_at) VALUES (?, ?, 'user', 'A boat?', ?)";
+    sqlx::query(sql).bind(f.thread).bind(run).bind(now()).execute(&f.store.pool).await.unwrap();
+    let judge = format!("{DECISION} {wording}");
+    let met = Some(Verdict::Met);
+    f.store.store.judge_run(run, VerdictSource::Model, met, Some(&judge), None, now()).await.unwrap();
+    assert!(!can_be_found(&f, run).await, "the judge is not measured yet");
+
+    measure(&f).await;
+    assert!(can_be_found(&f, run).await, "the judge is good");
+
+    decision.is(Way::Yes);
+    sqlx::query("DELETE FROM observations WHERE judge = ?").bind(DECISION).execute(&f.store.pool).await.unwrap();
+    measure(&f).await;
+    assert!(is_poor(&f, "answered").await);
+    assert!(!can_be_found(&f, run).await, "the judge is poor");
+
+    rate(&f, run, VerdictSource::Owner, Verdict::Met).await;
+    assert!(can_be_found(&f, run).await, "the owner has said so");
+}

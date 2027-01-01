@@ -4,6 +4,7 @@ use oc_kit::OcError;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::SqliteConnection;
+use time::format_description::well_known::Rfc3339;
 use time::{Duration, OffsetDateTime, UtcOffset};
 
 use super::Store;
@@ -11,9 +12,7 @@ use super::acts::{self, Loop, NewAct};
 use super::changes::{Changed, Kind, Source, What};
 use crate::error::Error;
 use crate::evolution::odds::{Counts, better};
-use crate::evolution::rules::{
-    Act, SOURCE_CERTAINTY, SOURCE_DAYS, SOURCE_FEWEST, SOURCE_MOST_STEPS, SOURCE_STEP_REST_DAYS,
-};
+use crate::evolution::rules::{Act, SOURCE_CERTAINTY, SOURCE_DAYS, SOURCE_FEWEST, SOURCE_MOST_STEPS};
 
 /// Saved as JSON in the log, so a change of its form needs a migration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,29 +48,36 @@ impl Strictness {
     }
 }
 
-/// What is known of a source since its last step, which is all that counts for the next one.
+/// What is known of a source in the window that goes on, which is all that counts for its next step.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Weighed {
     pub(crate) steps: u32,
     /// When the last step was.
-    pub(crate) last: Option<OffsetDateTime>,
+    last: Option<OffsetDateTime>,
+    /// When the window began: with the last look, whatever came of it. Nothing if the source was never looked at.
+    pub(crate) since: Option<OffsetDateTime>,
     pub(crate) with: Counts,
     pub(crate) without: Counts,
 }
 
 impl Store {
-    /// Only what was saved since the last step counts, because the rest was not saved by the threshold that is to be judged.
-    pub(crate) async fn source_since_step(&self, source: Source, now: OffsetDateTime) -> Result<Weighed, Error> {
+    /// Of memories only those count that were saved since the last step, because the rest was not saved by the threshold that
+    /// is to be judged.
+    pub(crate) async fn source_since_look(&self, source: Source) -> Result<Weighed, Error> {
         let present = sqlx::query!(
-            r#"SELECT steps AS "steps: u32", since AS "since: OffsetDateTime" FROM stricter WHERE source = ?"#,
+            r#"SELECT steps AS "steps: u32", since AS "last: OffsetDateTime", looked_at AS "looked_at: OffsetDateTime"
+               FROM stricter WHERE source = ?"#,
             source
         );
         let present = present.fetch_optional(&self.pool).await?;
-        let last = present.as_ref().and_then(|present| present.since);
-        let earliest = now - Duration::days(SOURCE_DAYS.into());
-        let since = last.map_or(earliest, |last| last.max(earliest));
-        let (with, without) = self.withheld_effect(source, since, last).await?;
-        Ok(Weighed { steps: present.map_or(0, |present| present.steps), last, with, without })
+        let steps = present.as_ref().map_or(0, |present| present.steps);
+        let last = present.as_ref().and_then(|present| present.last);
+        let since = present.and_then(|present| present.looked_at);
+        let (with, without) = match since {
+            Some(since) => self.withheld_effect(source, since, last).await?,
+            None => (Counts::default(), Counts::default()),
+        };
+        Ok(Weighed { steps, last, since, with, without })
     }
 
     /// By how many steps saving from this source is stricter.
@@ -89,13 +95,22 @@ impl Store {
         Ok(Strictness { source, before: read(before)?.steps, steps: read(&changed.after)?.steps })
     }
 
-    /// Makes saving from this source one step stricter if runs with something from it do worse than those from which that
-    /// was left out, and takes a step back if they do better.
+    /// Once a window is full, makes saving from this source one step stricter if runs with something from it do worse than
+    /// those from which that was left out, and takes a step back if they do better. Whatever comes of it, these runs do not
+    /// count again.
     pub(crate) async fn weigh_source(&self, source: Source, now: OffsetDateTime) -> Result<(), Error> {
-        let Weighed { steps, last, with, without } = self.source_since_step(source, now).await?;
-        if last.is_some_and(|last| now < last + Duration::days(SOURCE_STEP_REST_DAYS.into())) {
+        let Weighed { steps, last, since, with, without } = self.source_since_look(source).await?;
+        let Some(since) = since else {
+            let begins = now.to_offset(UtcOffset::UTC);
+            sqlx::query!("INSERT OR IGNORE INTO stricter (source, steps, looked_at) VALUES (?, 0, ?)", source, begins)
+                .execute(&self.pool)
+                .await?;
+            return Ok(());
+        };
+        if now < since + Duration::days(SOURCE_DAYS.into()) {
             return Ok(());
         }
+        // Then the window goes on until there are more.
         if [with, without].iter().any(|counts| counts.good + counts.bad < f64::from(SOURCE_FEWEST)) {
             return Ok(());
         }
@@ -105,14 +120,19 @@ impl Store {
         } else if helps >= SOURCE_CERTAINTY && steps > 0 {
             (Act::Looser, steps - 1, helps)
         } else {
+            let now = now.to_offset(UtcOffset::UTC);
+            // Not if the owner has undone a step meanwhile, which has begun a window too.
+            sqlx::query!("UPDATE stricter SET looked_at = ? WHERE source = ? AND looked_at = ?", now, source, since)
+                .execute(&self.pool)
+                .await?;
             return Ok(());
         };
         let measured = json!({
             "source": source, "steps": after, "good": with.good, "bad": with.bad, "good_without": without.good,
             "bad_without": without.bad, "line": SOURCE_CERTAINTY, "certainty": certainty,
+            "since": since.format(&Rfc3339).map_err(OcError::internal)?,
         });
         let mut tx = self.write().await?;
-        sqlx::query!("INSERT OR IGNORE INTO stricter (source, steps) VALUES (?, 0)", source).execute(&mut *tx).await?;
         let present = sqlx::query!(
             r#"SELECT id AS "id!", steps AS "steps: u32", since AS "since: OffsetDateTime" FROM stricter WHERE source = ?"#,
             source
@@ -154,6 +174,8 @@ pub(super) async fn set_standing(
     now: OffsetDateTime,
 ) -> Result<(), Error> {
     let (Standing { steps }, now) = (read(standing)?, now.to_offset(UtcOffset::UTC));
-    sqlx::query!("UPDATE stricter SET steps = ?, since = ? WHERE id = ?", steps, now, id).execute(db).await?;
+    sqlx::query!("UPDATE stricter SET steps = ?1, since = ?2, looked_at = ?2 WHERE id = ?3", steps, now, id)
+        .execute(db)
+        .await?;
     Ok(())
 }

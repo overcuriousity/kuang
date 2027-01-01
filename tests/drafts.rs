@@ -863,6 +863,22 @@ async fn work_that_was_drafted_from_gives_nothing_more_for_90_days() {
     }
 }
 
+/// The draft is there all the same, so the work does not need another one.
+#[tokio::test]
+async fn work_was_drafted_from_also_if_its_judge_turns_out_to_be_poor() {
+    let b = bench().await;
+    for run in b.runs(&SAVES[..3]).await {
+        b.sql("UPDATE runs SET verdict = 'unknown' WHERE id = ?", run).await;
+        let met = Some(Verdict::Met);
+        b.t.store.judge_run(run, VerdictSource::Model, met, Some("bad w"), None, NOW).await.unwrap();
+    }
+    b.server.reply(skill(NAME, STEPS));
+    assert_eq!(b.finish().await, 1);
+    support::is_poor(&b.t.pool, "bad").await;
+    b.runs(&SAVES[3..]).await;
+    assert_eq!((b.finish().await, b.drafts().await.len()), (0, 1));
+}
+
 #[tokio::test]
 async fn a_run_that_had_a_skill_teaches_nothing_new() {
     let b = bench().await;

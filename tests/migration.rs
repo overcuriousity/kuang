@@ -659,7 +659,7 @@ async fn a_stage_five_database_keeps_everything_and_each_verdict_gets_its_source
     let withheld: Vec<bool> = sqlx::query_scalar("SELECT withheld FROM shown").fetch_all(&pool).await.unwrap();
     assert_eq!(withheld, [false]);
     let noted: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM runs_to_index").fetch_one(&pool).await.unwrap();
-    assert_eq!(noted, 0, "no verdict has changed");
+    assert_eq!(noted, 1, "no verdict has changed, but one is only what a judge has said");
     assert!(sqlx::query("PRAGMA foreign_key_check").fetch_all(&pool).await.unwrap().is_empty());
 
     let sql = "INSERT INTO changes (what, by, created_at) VALUES ('edited', 'regulator', '')";

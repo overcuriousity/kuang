@@ -687,11 +687,13 @@ pub(super) async fn find(db: &mut SqliteConnection, id: i64) -> Result<Option<Sk
         r#"SELECT s.id AS "id!", name, state AS "state: SkillState", version_id,
                   (SELECT COUNT(*) FROM skill_versions WHERE skill_id = s.id AND state = 'waiting') AS "waiting!: u32",
                   (SELECT COUNT(*) FROM skill_reads x JOIN runs r ON r.id = x.run_id
-                   WHERE x.version_id = s.version_id AND r.verdict = 'met' AND NOT r.for_case
+                   WHERE x.version_id = s.version_id AND r.verdict = 'met'
+                     AND NOT EXISTS (SELECT 1 FROM doubtful_runs WHERE id = r.id)
                      AND NOT EXISTS (SELECT 1 FROM skill_versions n WHERE n.run_id = r.id AND n.skill_id = s.id
                                                                       AND n.id > x.version_id)) AS "met!: u32",
                   (SELECT COUNT(*) FROM skill_reads x JOIN runs r ON r.id = x.run_id
-                   WHERE x.version_id = s.version_id AND r.verdict = 'not_met' AND NOT r.for_case
+                   WHERE x.version_id = s.version_id AND r.verdict = 'not_met'
+                     AND NOT EXISTS (SELECT 1 FROM doubtful_runs WHERE id = r.id)
                      AND NOT EXISTS (SELECT 1 FROM skill_versions n WHERE n.run_id = r.id AND n.skill_id = s.id
                                                                       AND n.id > x.version_id)) AS "not_met!: u32",
                   d.measured ->> 'bad' AS "failed?: f64", d.measured ->> 'uses' AS "uses?: u32"

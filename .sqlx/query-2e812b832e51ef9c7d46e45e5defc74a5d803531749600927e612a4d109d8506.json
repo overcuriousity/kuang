@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT s.id AS \"id!\", a.change_id AS \"change!: i64\", a.created_at AS \"created_at: OffsetDateTime\", a.act,\n                  a.measured ->> 'good' AS \"good!: f64\", a.measured ->> 'bad' AS \"bad!: f64\",\n                  a.measured ->> 'good_without' AS \"good_without!: f64\", a.measured ->> 'bad_without' AS \"bad_without!: f64\",\n                  (SELECT c.created_at FROM changed x JOIN changes c ON c.id = x.change_id\n                   WHERE x.kind = 'source' AND x.item = s.id AND c.id < a.change_id ORDER BY c.id DESC LIMIT 1)\n                    AS \"last?: OffsetDateTime\"\n           FROM stricter s JOIN acts a ON a.loop = 'sources' AND a.item = s.id\n           WHERE s.source = ? AND a.change_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM changes WHERE undoes = a.change_id)\n           ORDER BY a.id DESC LIMIT 1",
+  "query": "SELECT s.id AS \"id!\", a.change_id AS \"change!: i64\", a.created_at AS \"created_at: OffsetDateTime\", a.act,\n                  a.measured ->> 'good' AS \"good!: f64\", a.measured ->> 'bad' AS \"bad!: f64\",\n                  a.measured ->> 'good_without' AS \"good_without!: f64\", a.measured ->> 'bad_without' AS \"bad_without!: f64\",\n                  a.measured ->> 'since' AS \"since: OffsetDateTime\",\n                  (SELECT c.created_at FROM changed x JOIN changes c ON c.id = x.change_id\n                   WHERE x.kind = 'source' AND x.item = s.id AND c.id < a.change_id ORDER BY c.id DESC LIMIT 1)\n                    AS \"last?: OffsetDateTime\"\n           FROM stricter s JOIN acts a ON a.loop = 'sources' AND a.item = s.id\n           WHERE s.source = ? AND a.change_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM changes WHERE undoes = a.change_id)\n           ORDER BY a.id DESC LIMIT 1",
   "describe": {
     "columns": [
       {
@@ -72,8 +72,14 @@
         "origin": "Expression"
       },
       {
-        "name": "last?: OffsetDateTime",
+        "name": "since: OffsetDateTime",
         "ordinal": 8,
+        "type_info": "Null",
+        "origin": "Expression"
+      },
+      {
+        "name": "last?: OffsetDateTime",
+        "ordinal": 9,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -95,8 +101,9 @@
       null,
       null,
       null,
+      null,
       true
     ]
   },
-  "hash": "118ebbf71c05f469510ceff8da02fa1935d6915fdb2de83f1b83127ee68dfb88"
+  "hash": "2e812b832e51ef9c7d46e45e5defc74a5d803531749600927e612a4d109d8506"
 }

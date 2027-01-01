@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT s.id AS \"id!\", name, state AS \"state: SkillState\", version_id,\n                  (SELECT COUNT(*) FROM skill_versions WHERE skill_id = s.id AND state = 'waiting') AS \"waiting!: u32\",\n                  (SELECT COUNT(*) FROM skill_reads x JOIN runs r ON r.id = x.run_id\n                   WHERE x.version_id = s.version_id AND r.verdict = 'met' AND NOT r.for_case\n                     AND NOT EXISTS (SELECT 1 FROM skill_versions n WHERE n.run_id = r.id AND n.skill_id = s.id\n                                                                      AND n.id > x.version_id)) AS \"met!: u32\",\n                  (SELECT COUNT(*) FROM skill_reads x JOIN runs r ON r.id = x.run_id\n                   WHERE x.version_id = s.version_id AND r.verdict = 'not_met' AND NOT r.for_case\n                     AND NOT EXISTS (SELECT 1 FROM skill_versions n WHERE n.run_id = r.id AND n.skill_id = s.id\n                                                                      AND n.id > x.version_id)) AS \"not_met!: u32\",\n                  d.measured ->> 'bad' AS \"failed?: f64\", d.measured ->> 'uses' AS \"uses?: u32\"\n           FROM skills s LEFT JOIN suspended_skills d ON d.id = s.id WHERE s.id = ?",
+  "query": "SELECT s.id AS \"id!\", name, state AS \"state: SkillState\", version_id,\n                  (SELECT COUNT(*) FROM skill_versions WHERE skill_id = s.id AND state = 'waiting') AS \"waiting!: u32\",\n                  (SELECT COUNT(*) FROM skill_reads x JOIN runs r ON r.id = x.run_id\n                   WHERE x.version_id = s.version_id AND r.verdict = 'met'\n                     AND NOT EXISTS (SELECT 1 FROM doubtful_runs WHERE id = r.id)\n                     AND NOT EXISTS (SELECT 1 FROM skill_versions n WHERE n.run_id = r.id AND n.skill_id = s.id\n                                                                      AND n.id > x.version_id)) AS \"met!: u32\",\n                  (SELECT COUNT(*) FROM skill_reads x JOIN runs r ON r.id = x.run_id\n                   WHERE x.version_id = s.version_id AND r.verdict = 'not_met'\n                     AND NOT EXISTS (SELECT 1 FROM doubtful_runs WHERE id = r.id)\n                     AND NOT EXISTS (SELECT 1 FROM skill_versions n WHERE n.run_id = r.id AND n.skill_id = s.id\n                                                                      AND n.id > x.version_id)) AS \"not_met!: u32\",\n                  d.measured ->> 'bad' AS \"failed?: f64\", d.measured ->> 'uses' AS \"uses?: u32\"\n           FROM skills s LEFT JOIN suspended_skills d ON d.id = s.id WHERE s.id = ?",
   "describe": {
     "columns": [
       {
@@ -93,5 +93,5 @@
       null
     ]
   },
-  "hash": "556abf35c232f5604618815c553548b29b3532a3a77a1843808f06cc42b70249"
+  "hash": "369b7cbcb299b7d5f5f04e7f15e72836adab0ea26bf9fc2e5ebf9e0b58c31e79"
 }

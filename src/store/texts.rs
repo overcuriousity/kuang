@@ -106,13 +106,14 @@ pub(super) async fn earlier(db: &mut SqliteConnection, task: i64) -> Result<Vec<
     Ok(earlier.collect())
 }
 
-/// How often a loop has given the task another text since a run of it has reached its aim.
+/// How often a loop has given the task another text since a run of it has reached its aim, by a word that counts.
 pub(super) async fn rewrites(db: &mut SqliteConnection, task: i64) -> Result<u32, Error> {
     let rewrites = sqlx::query_scalar!(
         r#"SELECT COUNT(*) AS "count!: u32" FROM task_texts t
            WHERE t.task_id = ? AND t.by_loop AND NOT EXISTS (
              SELECT 1 FROM workflows f JOIN workers w ON w.workflow_id = f.id JOIN runs r ON r.id = w.run_id
-             WHERE f.task_id = t.task_id AND w.parent_run IS NULL AND r.id > t.last_run AND r.verdict = 'met')"#,
+             WHERE f.task_id = t.task_id AND w.parent_run IS NULL AND r.id > t.last_run AND r.verdict = 'met'
+               AND NOT EXISTS (SELECT 1 FROM doubtful_runs WHERE id = r.id))"#,
         task
     );
     Ok(rewrites.fetch_one(db).await?)

@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT COALESCE(MAX(measured ->> 'last_run'), 0) AS \"run!: i64\" FROM acts\n           WHERE loop = 'memories' AND item = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "run!: i64",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "b74080d66b357a06b6eb4addd32d8b078008a5e0ef10992e71523c540ab4cf93"
+}

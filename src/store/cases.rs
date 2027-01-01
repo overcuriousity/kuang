@@ -190,8 +190,7 @@ impl Store {
 async fn save(db: &mut SqliteConnection, run: i64, spec: &Spec, now: OffsetDateTime) -> Result<(), Error> {
     let confirmed = sqlx::query_scalar!(
         r#"SELECT task_id AS "task: i64" FROM confirmed_runs
-           WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM doubtful_runs WHERE id = ?1)
-             AND NOT EXISTS (SELECT 1 FROM unlearned_runs WHERE run_id = ?1)"#,
+           WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM unlearned_runs WHERE run_id = ?1)"#,
         run
     );
     let Some(task) = confirmed.fetch_optional(&mut *db).await? else { return Ok(()) };

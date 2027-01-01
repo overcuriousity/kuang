@@ -23,7 +23,7 @@ use crate::store::overview::{Loop, Went};
 use crate::store::sources::Weighed;
 
 /// For so long back the loops are measured.
-const DAYS: u32 = SOURCE_DAYS;
+const DAYS: u32 = 28;
 
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct Loops {
@@ -246,7 +246,7 @@ impl Service {
         Ok(Loops {
             on: settings.evolution.enabled,
             days: DAYS,
-            loops: vec![memories, self.sources(now).await?, skills, tasks, judges],
+            loops: vec![memories, self.sources().await?, skills, tasks, judges],
             judges: self.judges().await?,
             cases: CasesView { count, sealed },
             night: LastNight {
@@ -259,13 +259,13 @@ impl Service {
         })
     }
 
-    async fn sources(&self, now: OffsetDateTime) -> Result<LoopView, Error> {
+    async fn sources(&self) -> Result<LoopView, Error> {
         let ServiceParts { store, settings, .. } = &*self.parts;
         let (mut measured, mut observations) = (Vec::new(), 0);
         for (source, name) in
             [(Source::Harvest, "Finished conversations"), (Source::Chat, "Chats"), (Source::Worker, "Workers")]
         {
-            let Weighed { steps, last, with, without } = store.source_since_step(source, now).await?;
+            let Weighed { steps, since, with, without, .. } = store.source_since_look(source).await?;
             let [all_with, all_without] = [with, without].map(|counts| counts.good + counts.bad);
             // Whole numbers, because each run counts once.
             observations += (all_with + all_without) as u32;
@@ -287,8 +287,15 @@ impl Service {
                 0 => String::new(),
                 steps => format!(" It is {} stricter than at first.", counted(steps, "step")),
             };
-            let since = if last.is_some() { ", counted since its last step" } else { "" };
-            measured.push(format!("{went}{since}.{steps}"));
+            let when = since.map(|since| {
+                let day = |at| shown(at, &settings.timezone, "%Y-%m-%d");
+                format!(
+                    " Counted since {}, looked at from {} on.",
+                    day(since),
+                    day(since + Duration::days(SOURCE_DAYS.into()))
+                )
+            });
+            measured.push(format!("{went}.{}{steps}", when.unwrap_or_default()));
         }
         if measured.is_empty() {
             let acts = settings.decision.as_ref().is_some_and(|decision| decision.active);
@@ -297,7 +304,7 @@ impl Service {
             } else {
                 "It needs a decision model, which app.decision in the configuration sets."
             };
-            measured.push(format!("Nothing measured in the last {DAYS} days. {first}"));
+            measured.push(format!("Nothing measured since the last look. {first}"));
         }
         let last = self.last_act(Loop::Sources).await?;
         Ok(LoopView { observations, measured, last, ..LoopView::empty(Loop::Sources) })

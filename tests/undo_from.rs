@@ -449,7 +449,8 @@ async fn had(f: &Fixture, memory: i64, verdict: &str, withheld: bool) {
 
 #[tokio::test]
 async fn saving_is_less_strict_again_only_without_the_runs_that_the_step_has_counted() {
-    for withheld in [true, false] {
+    // The last one: the runs had ended before those that the step has counted.
+    for (withheld, since) in [(true, 1), (false, 1), (false, -1)] {
         let (f, site) = (engine().await, site().await);
         let (pool, now) = (&f.store.pool, support::pages::now());
         saved_from(&f, &site.url("/page"), SAVED).await;
@@ -462,7 +463,10 @@ async fn saving_is_less_strict_again_only_without_the_runs_that_the_step_has_cou
         let sql = "INSERT INTO changed (change_id, kind, item, before, after)
                    VALUES (?, 'source', 1, '{\"steps\":0}', '{\"steps\":1}')";
         sqlx::query(sql).bind(change).execute(pool).await.unwrap();
-        let measured = json!({"source": "chat", "steps": 1, "good": 1.0, "bad": 11.0, "good_without": 11.0,
+        let since = (now - time::Duration::days(since)).format(&time::format_description::well_known::Rfc3339).unwrap();
+        let is_counted =
+            time::OffsetDateTime::parse(&since, &time::format_description::well_known::Rfc3339).unwrap() < now;
+        let measured = json!({"source": "chat", "since": since, "steps": 1, "good": 1.0, "bad": 11.0, "good_without": 11.0,
                               "bad_without": 1.0, "certainty": 0.99});
         let sql = "INSERT INTO acts (loop, item, act, measured, change_id, created_at)
                    VALUES ('sources', 1, 'stricter', ?, ?, ?)";
@@ -470,7 +474,7 @@ async fn saving_is_less_strict_again_only_without_the_runs_that_the_step_has_cou
         act.execute(pool).await.unwrap();
         let taken = f.service().undo_from(&f.user().await, &Origin::Page(site.url("/page"))).await.unwrap();
         let steps: i64 = sqlx::query_scalar("SELECT steps FROM stricter").fetch_one(pool).await.unwrap();
-        assert_eq!((steps, taken.back.len()), if withheld { (1, 1) } else { (0, 2) }, "{taken:?}");
+        assert_eq!((steps, taken.back.len()), if withheld || !is_counted { (1, 1) } else { (0, 2) }, "{taken:?}");
     }
 }
 

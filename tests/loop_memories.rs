@@ -10,6 +10,7 @@ use std::time::Duration as StdDuration;
 use kuang::checks::Matter;
 use kuang::config::{DecisionFormat, DecisionSettings, Settings};
 use kuang::evolution::loops::memories::{Memories, Sources};
+use kuang::evolution::rules::SOURCE_DAYS;
 use kuang::llm::{NamedBackend, Pool};
 use kuang::memory::harvest::{Harvest, HarvestParts};
 use kuang::memory::librarian::{Did, Job};
@@ -175,6 +176,52 @@ async fn a_memory_that_helps_or_is_little_known_stays() {
     assert_eq!((state(&f, boat).await, state(&f, dog).await), (MemoryState::Deleted, MemoryState::Active));
 }
 
+/// A judge that is right of 19 in 20 harmless memories says of each in time that it misled four runs.
+#[tokio::test]
+async fn a_memory_that_misled_no_more_often_than_the_judge_errs_stays() {
+    let f = engine_with(|_| {}).await;
+    let memory = put(&f, "The user has a boat.", Source::Owner).await;
+    for number in 0..150 {
+        // The judge is not measured here, so one in five is expected.
+        uses(&f, memory, Verdict::Met, false, number % 10 == 0).await;
+        weigh(&f).await;
+        assert_eq!(state(&f, memory).await, MemoryState::Active, "{number}");
+    }
+}
+
+/// Each look has its own small chance to err, so there are few of them.
+#[tokio::test]
+async fn whether_a_memory_misleads_is_looked_at_once_the_runs_have_doubled() {
+    let f = engine_with(|_| {}).await;
+    let memory = put(&f, "The user has a boat.", Source::Owner).await;
+    for number in 1..=32 {
+        assert_eq!(state(&f, memory).await, MemoryState::Active, "{number}");
+        uses(&f, memory, Verdict::Met, false, number % 2 == 0).await;
+        weigh(&f).await;
+    }
+    assert_eq!(state(&f, memory).await, MemoryState::Deleted);
+}
+
+/// None of some ten examples wrong does not mean that it never is.
+#[tokio::test]
+async fn a_judge_that_was_right_about_all_examples_can_err_all_the_same() {
+    let f = engine_with(|_| {}).await;
+    let sql = "INSERT INTO judge_rates (judge, question, wording, good_accepted, good, bad_caught, bad, updated_at)
+               VALUES ('m', 'misled', 'v', 10, 10, 10, 10, '2026-01-01T00:00:00Z')";
+    sqlx::query(sql).execute(&f.store.pool).await.unwrap();
+    let memory = put(&f, "The user has a boat.", Source::Owner).await;
+    for number in 0..32 {
+        let run = uses(&f, memory, Verdict::Met, false, number % 8 == 0).await;
+        sqlx::query("UPDATE effects SET judge = 'm w, m v' WHERE run_id = ?")
+            .bind(run)
+            .execute(&f.store.pool)
+            .await
+            .unwrap();
+        weigh(&f).await;
+        assert_eq!(state(&f, memory).await, MemoryState::Active, "{number}");
+    }
+}
+
 /// Nothing new is said of the memory itself then.
 #[tokio::test]
 async fn a_later_verdict_counts_and_a_judge_that_errs_moves_the_line() {
@@ -239,6 +286,38 @@ async fn strictness(f: &Fixture) -> Vec<(String, i64)> {
     sqlx::query_as("SELECT source, steps FROM stricter ORDER BY source").fetch_all(&f.store.pool).await.unwrap()
 }
 
+async fn harvest(f: &Fixture) -> i64 {
+    strictness(f).await.into_iter().find(|(source, _)| source == "harvest").unwrap().1
+}
+
+/// By chance alone, one of many looks at the same runs would seem certain.
+#[tokio::test]
+async fn a_source_is_looked_at_once_for_each_window_of_new_runs() {
+    let f = engine_with(|_| {}).await;
+    let weigh = async || Sources::new(f.store.store.clone()).next(now()).await.unwrap();
+    let memory = put(&f, "The user has a boat.", Source::Harvest).await;
+    weigh().await;
+    compared(&f, memory, false, 0, 8).await;
+    compared(&f, memory, true, 8, 0).await;
+    weigh().await;
+    assert_eq!(acts(&f).await, []);
+    // The next ones say the opposite, so the look at all of them finds nothing.
+    compared(&f, memory, false, 8, 0).await;
+    compared(&f, memory, true, 0, 8).await;
+    a_window_later(&f).await;
+    weigh().await;
+    assert_eq!(acts(&f).await, []);
+    // They do not count again beside the new ones, which alone are enough.
+    compared(&f, memory, false, 0, 8).await;
+    compared(&f, memory, true, 8, 0).await;
+    weigh().await;
+    assert_eq!(acts(&f).await, []);
+    a_window_later(&f).await;
+    weigh().await;
+    assert_eq!(harvest(&f).await, 1);
+    assert_eq!(acts(&f).await[0].3["bad"], 8.0);
+}
+
 #[tokio::test]
 async fn a_source_whose_memories_harm_gets_a_stricter_threshold_and_loses_it_again() {
     let f = engine_with(|_| {}).await;
@@ -247,75 +326,85 @@ async fn a_source_whose_memories_harm_gets_a_stricter_threshold_and_loses_it_aga
     let weigh = async || Sources::new(f.store.store.clone()).next(now()).await.unwrap();
 
     // Nothing to compare with, and none of what the owner writes is asked about.
+    weigh().await;
     compared(&f, memory, false, 0, 8).await;
     compared(&f, own, false, 0, 8).await;
     compared(&f, own, true, 8, 0).await;
+    a_window_later(&f).await;
     assert!(matches!(weigh().await, Did::NotBefore(_)));
-    assert_eq!((strictness(&f).await, acts(&f).await), (vec![], vec![]));
+    assert!(strictness(&f).await.iter().all(|(_, steps)| *steps == 0));
+    assert_eq!(acts(&f).await, []);
 
     compared(&f, memory, true, 7, 1).await;
     weigh().await;
-    assert_eq!(strictness(&f).await, [("harvest".to_owned(), 1)]);
+    assert_eq!(harvest(&f).await, 1);
     let acted = acts(&f).await;
     let (of, item, act, measured, change) = &acted[0];
     assert_eq!((of.as_str(), item.is_some(), act.as_str(), change.is_some()), ("sources", true, "stricter", true));
     assert_eq!(
         (&measured["source"], &measured["steps"], &measured["line"]),
-        (&json!("harvest"), &json!(1), &json!(0.9))
+        (&json!("harvest"), &json!(1), &json!(0.99))
     );
     let counts = ["good", "bad", "good_without", "bad_without"].map(|name| measured[name].as_f64().unwrap());
     assert_eq!(counts, [0.0, 8.0, 7.0, 1.0]);
-    assert!(measured["certainty"].as_f64().unwrap() > 0.9);
+    assert!(measured["certainty"].as_f64().unwrap() > 0.99);
 
     // The same runs do not count twice, and nothing does that was saved before.
-    a_week_later(&f).await;
-    saved_long_ago(&f).await;
+    a_window_later(&f).await;
     weigh().await;
     compared(&f, memory, false, 8, 0).await;
     compared(&f, memory, true, 1, 7).await;
     weigh().await;
-    assert_eq!((strictness(&f).await[0].1, acts(&f).await.len()), (1, 1));
+    assert_eq!((harvest(&f).await, acts(&f).await.len()), (1, 1));
 
     let memory = put(&f, "The user has a cat.", Source::Harvest).await;
     compared(&f, memory, false, 8, 0).await;
     compared(&f, memory, true, 1, 7).await;
     weigh().await;
-    assert_eq!((strictness(&f).await[0].1, acts(&f).await[1].2.as_str()), (0, "looser"));
+    assert_eq!((harvest(&f).await, acts(&f).await[1].2.as_str()), (0, "looser"));
     // It is never less strict than it was measured.
-    a_week_later(&f).await;
-    saved_long_ago(&f).await;
     let memory = put(&f, "The user has a bird.", Source::Harvest).await;
     compared(&f, memory, false, 8, 0).await;
     compared(&f, memory, true, 1, 7).await;
+    a_window_later(&f).await;
     weigh().await;
-    assert_eq!((strictness(&f).await[0].1, acts(&f).await.len()), (0, 2));
+    assert_eq!((harvest(&f).await, acts(&f).await.len()), (0, 2));
 }
 
-/// As if the last step of each source had been eight days ago.
-async fn a_week_later(f: &Fixture) {
-    let since = now() - time::Duration::days(8);
-    sqlx::query("UPDATE stricter SET since = ?").bind(since).execute(&f.store.pool).await.unwrap();
-}
-
-/// All memories that are there.
-async fn saved_long_ago(f: &Fixture) {
-    sqlx::query("UPDATE memories SET created_at = '2026-01-01T00:00:00Z'").execute(&f.store.pool).await.unwrap();
+/// As if all that is there had happened so much earlier that the next look is due.
+async fn a_window_later(f: &Fixture) {
+    for (table, column) in [
+        ("runs", "ended_at"),
+        ("memories", "created_at"),
+        ("stricter", "since"),
+        ("stricter", "looked_at"),
+        ("changes", "created_at"),
+        ("acts", "created_at"),
+    ] {
+        let sql = format!(
+            "UPDATE {table} SET {column} = strftime('%Y-%m-%dT%H:%M:%fZ', julianday({column}) - {SOURCE_DAYS} - 1)
+             WHERE {column} IS NOT NULL"
+        );
+        sqlx::query(sqlx::AssertSqlSafe(sql)).execute(&f.store.pool).await.unwrap();
+    }
 }
 
 #[tokio::test]
-async fn a_source_rests_for_a_week_after_a_step() {
+async fn a_source_rests_for_a_window_after_a_step() {
     let f = engine_with(|_| {}).await;
     let weigh = async || Sources::new(f.store.store.clone()).next(now()).await.unwrap();
+    weigh().await;
+    a_window_later(&f).await;
     for (steps, content) in [(1, "The user has a boat."), (1, "The user has a dog.")] {
         let memory = put(&f, content, Source::Harvest).await;
         compared(&f, memory, false, 0, 8).await;
         compared(&f, memory, true, 8, 0).await;
         weigh().await;
-        assert_eq!(strictness(&f).await, [("harvest".to_owned(), steps)]);
+        assert_eq!(harvest(&f).await, steps);
     }
-    a_week_later(&f).await;
+    a_window_later(&f).await;
     weigh().await;
-    assert_eq!(strictness(&f).await, [("harvest".to_owned(), 2)]);
+    assert_eq!(harvest(&f).await, 2);
 }
 
 #[tokio::test]
@@ -324,11 +413,12 @@ async fn a_step_of_a_source_is_in_the_log_and_is_undone_there() {
     let store = &f.store.store;
     let weigh = async || Sources::new(store.clone()).next(now()).await.unwrap();
     let mut changes = Vec::new();
+    weigh().await;
     for content in ["The user has a boat.", "The user has a dog."] {
         let memory = put(&f, content, Source::Harvest).await;
         compared(&f, memory, false, 0, 8).await;
         compared(&f, memory, true, 8, 0).await;
-        a_week_later(&f).await;
+        a_window_later(&f).await;
         weigh().await;
         let change = store.changes_in(Area::Memories, 1, None).await.unwrap().remove(0);
         assert_eq!((change.what, change.by), (What::Edited, Source::Regulator));
@@ -354,12 +444,11 @@ async fn a_step_of_a_source_is_in_the_log_and_is_undone_there() {
     assert_eq!(store.later_changes(&[first, second]).await.unwrap(), [(first, second)].into());
     for (change, steps) in [(second, 1), (first, 0)] {
         assert!(matches!(store.undo(change, now()).await.unwrap(), Undone::Done(_)));
-        assert_eq!(strictness(&f).await, [("harvest".to_owned(), steps)]);
+        assert_eq!(harvest(&f).await, steps);
         // What has led to it does not lead to it again.
-        a_week_later(&f).await;
-        saved_long_ago(&f).await;
+        a_window_later(&f).await;
         weigh().await;
-        assert_eq!(strictness(&f).await, [("harvest".to_owned(), steps)]);
+        assert_eq!(harvest(&f).await, steps);
     }
 }
 
@@ -369,9 +458,9 @@ async fn a_step_is_undone_only_after_all_later_ones() {
     let f = engine_with(|_| {}).await;
     let store = &f.store.store;
     let mut changes = Vec::new();
+    Sources::new(store.clone()).next(now()).await.unwrap();
     for (content, harms) in [("A boat.", true), ("A dog.", false), ("A cat.", true)] {
-        saved_long_ago(&f).await;
-        a_week_later(&f).await;
+        a_window_later(&f).await;
         let memory = put(&f, content, Source::Harvest).await;
         let (with, without) = if harms { ((0, 8), (8, 0)) } else { ((8, 0), (0, 8)) };
         compared(&f, memory, false, with.0, with.1).await;
@@ -380,25 +469,26 @@ async fn a_step_is_undone_only_after_all_later_ones() {
         changes.push(store.changes_in(Area::Memories, 1, None).await.unwrap()[0].id);
     }
     let [first, second, third] = changes[..] else { panic!("{changes:?}") };
-    assert_eq!(strictness(&f).await, [("harvest".to_owned(), 1)]);
+    assert_eq!(harvest(&f).await, 1);
     assert_eq!(store.undo(first, now()).await.unwrap(), Undone::Later(third));
     assert_eq!(store.later_changes(&changes).await.unwrap(), [(first, third), (second, third)].into());
     for (change, steps) in [(third, 0), (second, 1), (first, 0)] {
         assert!(matches!(store.undo(change, now()).await.unwrap(), Undone::Done(_)), "{change}");
-        assert_eq!(strictness(&f).await, [("harvest".to_owned(), steps)]);
+        assert_eq!(harvest(&f).await, steps);
     }
 }
 
 #[tokio::test]
 async fn a_source_gets_three_steps_at_most() {
     let f = engine_with(|_| {}).await;
+    Sources::new(f.store.store.clone()).next(now()).await.unwrap();
     for (at, steps) in [1, 2, 3, 3].into_iter().enumerate() {
-        a_week_later(&f).await;
+        a_window_later(&f).await;
         let memory = put(&f, &format!("The user has {at} boats."), Source::Worker).await;
         compared(&f, memory, false, 0, 8).await;
         compared(&f, memory, true, 8, 0).await;
         Sources::new(f.store.store.clone()).next(now()).await.unwrap();
-        assert_eq!(strictness(&f).await, [("worker".to_owned(), steps)]);
+        assert!(strictness(&f).await.contains(&("worker".to_owned(), steps)));
     }
 }
 
