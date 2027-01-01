@@ -115,7 +115,9 @@ impl Store {
                       (SELECT COUNT(*) FROM dreams d JOIN judged_dreamt w ON w.dream_id = d.id
                        WHERE d.recipe_id = r.id AND w.useful = 1) AS "useful!: u32",
                       (SELECT COUNT(*) FROM dreams d JOIN judged_dreamt w ON w.dream_id = d.id
-                       WHERE d.recipe_id = r.id AND w.useful = 0) AS "useless!: u32"
+                       WHERE d.recipe_id = r.id AND w.useful = 0) AS "useless!: u32",
+                      (SELECT COUNT(*) FROM dreams d WHERE d.recipe_id = r.id AND NOT d.is_away AND d.status <> 'done')
+                        AS "empty!: u32"
                FROM recipes r
                WHERE r.state = 'active' AND r.phase IN (SELECT value FROM json_each(?)) ORDER BY r.id"#,
             phases
@@ -141,6 +143,7 @@ impl Store {
             },
             useful: row.useful,
             useless: row.useless,
+            empty: row.empty,
         });
         Ok(Recipes { requests, known: known.collect(), last })
     }
@@ -375,15 +378,40 @@ impl Store {
         written: &[Written],
         now: OffsetDateTime,
     ) -> Result<u32, Error> {
+        self.end_dream(of, (backend, usage), written, false, now).await
+    }
+
+    /// Notes an answer that had something in it, of which nothing could be used.
+    pub(crate) async fn refuse_dream(
+        &self,
+        of: DreamOf<'_>,
+        backend: &str,
+        usage: Usage,
+        now: OffsetDateTime,
+    ) -> Result<(), Error> {
+        self.end_dream(of, (backend, usage), &[], true, now).await?;
+        Ok(())
+    }
+
+    async fn end_dream(
+        &self,
+        of: DreamOf<'_>,
+        (backend, usage): (&str, Usage),
+        written: &[Written],
+        is_refused: bool,
+        now: OffsetDateTime,
+    ) -> Result<u32, Error> {
         let DreamOf { night, recipe, material, outside: was_marked } = of;
         let (at, tokens) = (now.to_offset(UtcOffset::UTC), i64::from(usage.input) + i64::from(usage.output));
         let mut tx = self.write().await?;
         let dream = sqlx::query!(
-            "INSERT INTO dreams (recipe_id, night, status, backend, tokens, created_at) VALUES (?, ?, 'nothing', ?, ?, ?)",
+            "INSERT INTO dreams (recipe_id, night, status, backend, tokens, is_refused, created_at)
+             VALUES (?, ?, 'nothing', ?, ?, ?, ?)",
             recipe,
             night,
             backend,
             tokens,
+            is_refused,
             at
         )
         .execute(&mut *tx)

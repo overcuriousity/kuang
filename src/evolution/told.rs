@@ -114,7 +114,7 @@ pub(crate) fn told(row: &ActRow) -> Told {
         Loop::Dreams if *act == Act::Retire => Told {
             what: format!("Memory {item}, which was dreamt, was retired."),
             why: format!(
-                "No answer has relied on it for {} days.",
+                "No good answer has relied on it for {} days.",
                 measured["unused_days"].as_i64().unwrap_or_default()
             ),
         },
@@ -122,7 +122,7 @@ pub(crate) fn told(row: &ActRow) -> Told {
             let recipe = |name: &str| measured[name].as_i64().unwrap_or_default();
             let (best, gone) = (recipe("best"), recipe("gone"));
             let why = match measured["unusable"].as_i64() {
-                Some(times) => format!("Of its last {times} answers nothing could be saved."),
+                Some(times) => format!("Nothing of its last {times} answers could be used."),
                 None => format!(
                     "Of what it has dreamt {} of {} was of use, and of recipe {best} {} of {}.{}",
                     short(good),

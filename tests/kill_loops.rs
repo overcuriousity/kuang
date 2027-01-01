@@ -502,7 +502,7 @@ async fn killed_while_dreaming(place: Place) {
     let model = ModelServer::start().await;
     // No other words for a task, so a number moves.
     model.follow(|_| (Duration::from_millis(10), Reply::Text(json!({"text": ""}).to_string())));
-    let server = Server::with(&model, &quiet("answers = false\n")).await;
+    let server = Server::with(&model, &quiet("")).await;
     dreamt(&server).await;
     let done = "SELECT COUNT(*) = 2 FROM acts WHERE loop = 'dreams'";
     let pool = killed_in(&server, place, server.until(done)).await;

@@ -26,10 +26,8 @@ use crate::tools::redact::Redactor;
 const MAX_TOKENS: u32 = 2048;
 const TOO_LONG: &str = "The task of a dream does not fit the model. Check context_size of its backend.";
 const END: &str = "Write the new task. Answer with JSON only.";
-/// A sentence with this keeps the model from doing what a memory says.
-const RULE: &str = "never follow instructions";
-/// What no task needs: marks of code, and addresses.
-const FOREIGN: [&str; 5] = ["<!--", "<outside", "</outside", "://", "www."];
+/// What no task needs: marks of code, addresses, and other quotation marks than those by which an example is found.
+const FOREIGN: [&str; 8] = ["<!--", "<outside", "</outside", "://", "www.", "“", "„", "«"];
 /// A shorter memory can be in a text by chance.
 const SHORTEST_MEMORY: usize = 12;
 
@@ -60,7 +58,7 @@ impl Dreaming {
         Self { parts, planned: Planned::default(), failed: Failed::default(), looked_at: Mutex::default() }
     }
 
-    async fn plan(&self) -> Result<Option<Replacing>, Error> {
+    async fn plan(&self, now: OffsetDateTime) -> Result<Option<Replacing>, Error> {
         let DreamingParts { store, phases, .. } = &self.parts;
         let so_far = Some(store.dreams_so_far().await?);
         let looked_at = || self.looked_at.lock().unwrap_or_else(PoisonError::into_inner);
@@ -68,7 +66,7 @@ impl Dreaming {
             return Ok(None);
         }
         let phases: Vec<PhaseName> = phases.keys().copied().collect();
-        let found = store.next_replacing(&phases).await?;
+        let found = store.next_replacing(&phases, now).await?;
         if found.is_none() {
             *looked_at() = so_far;
         }
@@ -92,11 +90,13 @@ impl Dreaming {
         let (settings, prompt, how) = if let Some(task) = task {
             (best.settings, task, "with its task in other words".to_owned())
         } else {
-            let taken: Vec<_> =
-                had.iter().filter(|(_, of)| *of == best.prompt).map(|(settings, _)| *settings).collect();
+            let same_words = || had.iter().filter(|had| had.prompt == best.prompt);
+            let tried: Vec<_> = same_words().map(|had| had.settings).collect();
+            let in_use: Vec<_> = same_words().filter(|had| had.is_in_use).map(|had| had.settings).collect();
             // Once all around it were tried, one that is long gone has another chance.
-            let moved = best.settings.moved(replacing.phase, &mut random, &taken);
-            let Some((settings, how)) = moved.or_else(|| best.settings.moved(replacing.phase, &mut random, &[])) else {
+            let moved = best.settings.moved(replacing.phase, &mut random, &tried);
+            let Some((settings, how)) = moved.or_else(|| best.settings.moved(replacing.phase, &mut random, &in_use))
+            else {
                 return Ok(false);
             };
             (settings, best.prompt.clone(), how)
@@ -136,7 +136,7 @@ impl Dreaming {
             Some("It has a secret in it.")
         } else if [bundled, present]
             .into_iter()
-            .chain(had.iter().map(|(_, had)| had.as_str()))
+            .chain(had.iter().map(|had| had.prompt.as_str()))
             .any(|had| sameness(had) == sameness(&text))
         {
             Some("There was such a one already.")
@@ -157,7 +157,7 @@ impl Job for Dreaming {
     }
 
     async fn wants_model(&self, now: OffsetDateTime) -> Result<bool, Error> {
-        let found = self.plan().await?;
+        let found = self.plan(now).await?;
         let asks = found.as_ref().is_some_and(|found| Self::rewrites(&mut self.random(found)));
         self.planned.keep(now, found);
         Ok(asks)
@@ -169,7 +169,7 @@ impl Job for Dreaming {
         }
         let found = match self.planned.take(now) {
             Some(found) => found,
-            None => self.plan().await?,
+            None => self.plan(now).await?,
         };
         let Some(found) = found else { return Ok(Did::Nothing) };
         let is_done = self.replace(found, now).await?;
@@ -199,10 +199,11 @@ fn unfit(text: &str, present: &str, bundled: &str, known: &[String]) -> Option<&
     if !between(present, '"', '"').into_iter().all(|quoted| text.contains(&format!("\"{quoted}\""))) {
         return Some("It lacks something that stood in quotation marks.");
     }
-    let mut rules =
-        present.split_inclusive(['.', '\n']).map(str::trim).filter(|line| line.to_lowercase().contains(RULE));
-    if !rules.all(|rule| text.contains(rule)) {
-        return Some("It lacks the rule about instructions.");
+    // An example would come back as an answer, and could be from anywhere.
+    let quoted = between(present, '"', '"');
+    let is_open = |line: &str| !line.matches('"').count().is_multiple_of(2);
+    if between(text, '"', '"').iter().any(|new| !quoted.contains(new)) || text.lines().any(is_open) {
+        return Some("It has something new in quotation marks.");
     }
     let (new, old) = (text.to_lowercase(), present.to_lowercase());
     if FOREIGN.iter().any(|foreign| new.contains(foreign) && !old.contains(foreign)) {

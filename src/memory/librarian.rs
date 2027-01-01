@@ -365,7 +365,7 @@ fn phases(ServiceParts { store, settings, embedder, prompts, .. }: &ServiceParts
     let prediction = Prediction { store: store.clone(), owner, timezone, language };
     let mut phases = vec![Registered::new(prediction, prompts.dream_prediction.clone())];
     // Each of these makes memories of memories.
-    if settings.memory.enabled {
+    if settings.dreams_of_memories() {
         let remembered = Remembered { store: store.clone(), embedder: embedder.clone(), seed: String::new() };
         phases.push(Registered::new(Association::new(remembered.clone()), prompts.dream_association.clone()));
         phases.push(Registered::new(Schema::new(remembered), prompts.dream_schema.clone()));

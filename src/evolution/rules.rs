@@ -304,11 +304,15 @@ pub const DREAM_FEWEST: u32 = 5;
 /// result, and with this about one of them is replaced in a year (`tests/loop_dreams.rs`).
 pub const DREAM_CERTAINTY: f64 = 0.98;
 
-/// A recipe is replaced at once after so many answers in a row of which nothing could be saved.
+/// A recipe is replaced at once if nothing could be used of so many answers in a row. One that says that there is nothing does
+/// not count: that is often right, and recipes that are equally good would take turns.
 pub const DREAM_UNUSABLE: u32 = 10;
 
 /// After so many days without use, a memory that was dreamt is retired.
 pub const DREAM_UNUSED: u32 = 28;
+
+/// So long the results of later dreams wait until it is known of a dream whether it was of use.
+pub const DREAM_OPEN: i64 = 180;
 
 /// A recipe that is to be replaced by a copy of the best one.
 #[derive(Debug, Clone, Copy, PartialEq)]

@@ -44,7 +44,7 @@ async fn without_anything_measured_each_loop_says_what_has_to_happen_first() {
         ("skills", "It begins once a run has read a skill"),
         ("tasks", "It begins once a worker of a task is done"),
         ("judges", "rate an answer with /good or /bad"),
-        ("dreams", "It begins once an answer has relied on a dream"),
+        ("dreams", "It begins once an answer has relied on a dream, or none has for 28 days"),
     ] {
         has(item(&page, &format!("loop-{name}")), &["Nothing measured ", first, "changed nothing yet"]);
     }
@@ -102,7 +102,7 @@ async fn the_loop_of_dreams_says_how_many_were_of_use_and_what_it_did_last() {
     }
     acted(&g, "dreams", 7, "retire", json!({"unused_days": 31})).await;
     let page = g.page("/loops").await;
-    let retired = "Memory 7, which was dreamt, was retired. No answer has relied on it for 31 days.";
+    let retired = "Memory 7, which was dreamt, was retired. No good answer has relied on it for 31 days.";
     has(item(&page, "loop-dreams"), &["<strong>25%</strong> 5 of 20 dreams turned out to be of use.", retired]);
 }
 

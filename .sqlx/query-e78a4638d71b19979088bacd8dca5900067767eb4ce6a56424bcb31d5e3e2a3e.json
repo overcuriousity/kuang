@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT r.id AS \"id!\", r.phase AS \"phase: PhaseName\", r.settings AS \"settings: Json<RecipeSettings>\", r.prompt,\n                      r.parent, r.why,\n                      (SELECT COUNT(*) FROM dreams d JOIN judged_dreamt w ON w.dream_id = d.id\n                       WHERE d.recipe_id = r.id AND w.useful = 1) AS \"useful!: u32\",\n                      (SELECT COUNT(*) FROM dreams d JOIN judged_dreamt w ON w.dream_id = d.id\n                       WHERE d.recipe_id = r.id AND w.useful = 0) AS \"useless!: u32\"\n               FROM recipes r\n               WHERE r.state = 'active' AND r.phase IN (SELECT value FROM json_each(?)) ORDER BY r.id",
+  "query": "SELECT r.id AS \"id!\", r.phase AS \"phase: PhaseName\", r.settings AS \"settings: Json<RecipeSettings>\", r.prompt,\n                      r.parent, r.why,\n                      (SELECT COUNT(*) FROM dreams d JOIN judged_dreamt w ON w.dream_id = d.id\n                       WHERE d.recipe_id = r.id AND w.useful = 1) AS \"useful!: u32\",\n                      (SELECT COUNT(*) FROM dreams d JOIN judged_dreamt w ON w.dream_id = d.id\n                       WHERE d.recipe_id = r.id AND w.useful = 0) AS \"useless!: u32\",\n                      (SELECT COUNT(*) FROM dreams d WHERE d.recipe_id = r.id AND NOT d.is_away AND d.status <> 'done')\n                        AS \"empty!: u32\"\n               FROM recipes r\n               WHERE r.state = 'active' AND r.phase IN (SELECT value FROM json_each(?)) ORDER BY r.id",
   "describe": {
     "columns": [
       {
@@ -80,6 +80,12 @@
         "ordinal": 7,
         "type_info": "Null",
         "origin": "Expression"
+      },
+      {
+        "name": "empty!: u32",
+        "ordinal": 8,
+        "type_info": "Null",
+        "origin": "Expression"
       }
     ],
     "parameters": {
@@ -93,8 +99,9 @@
       true,
       false,
       null,
+      null,
       null
     ]
   },
-  "hash": "38785e282396bc3eb35bdc309befcdc89b1f3d5b5546a688a22c716cd316ea18"
+  "hash": "e78a4638d71b19979088bacd8dca5900067767eb4ce6a56424bcb31d5e3e2a3e"
 }

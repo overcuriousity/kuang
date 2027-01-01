@@ -131,6 +131,8 @@ pub struct Known {
     pub recipe: Recipe,
     pub useful: u32,
     pub useless: u32,
+    /// How many requests brought nothing that was saved.
+    pub empty: u32,
 }
 
 /// All that a night has to know to draw.
@@ -159,11 +161,13 @@ impl Recipes {
     }
 
     /// Each has one draw of what its share of use may be, and the highest is taken. One that is hardly known can have a high
-    /// one, so it has its turn now and then.
+    /// one, so it has its turn now and then. A request that brought nothing counts as one without use, because a night has only
+    /// so many.
     fn draw_one(&self, phase: Option<PhaseName>, random: &mut Random) -> Option<Recipe> {
         let (useful, useless) = DREAM_BEFORE;
         let of_phase = self.known.iter().filter(|known| phase.is_none_or(|phase| known.recipe.phase == phase));
-        let drawn = of_phase.map(|known| (random.beta(useful + known.useful, useless + known.useless), known));
+        let drawn =
+            of_phase.map(|known| (random.beta(useful + known.useful, useless + known.useless + known.empty), known));
         drawn.max_by(|(one, _), (other, _)| one.total_cmp(other)).map(|(_, known)| known.recipe.clone())
     }
 }

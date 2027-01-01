@@ -18,7 +18,7 @@ use crate::dream::recipes::{Recipe, RecipeSettings};
 use crate::engine::prompt::zoned;
 use crate::error::Error;
 use crate::evolution::odds::Counts;
-use crate::evolution::rules::{Act, DREAM_FEWEST, DREAM_UNUSABLE, DREAM_UNUSED, Weakest, dream_mean, weakest};
+use crate::evolution::rules::{Act, DREAM_OPEN, DREAM_UNUSABLE, DREAM_UNUSED, Weakest, dream_mean, weakest};
 
 /// So long after a run what the owner writes next can still change how it went.
 const SETTLES: Duration = Duration::DAY;
@@ -30,9 +30,16 @@ pub(crate) struct Replacing {
     pub(crate) gone: i64,
     /// The new one is a changed copy of it.
     pub(crate) best: Recipe,
-    /// The settings and the texts of all that the phase has ever had.
-    pub(crate) had: Vec<(RecipeSettings, String)>,
+    /// All that the phase has ever had.
+    pub(crate) had: Vec<Had>,
     pub(crate) measured: Value,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Had {
+    pub(crate) settings: RecipeSettings,
+    pub(crate) prompt: String,
+    pub(crate) is_in_use: bool,
 }
 
 /// A recipe with what counts of its results.
@@ -47,6 +54,9 @@ impl Store {
     ///
     /// A memory was of use if a run relied on it that went well, and of none if it was taken out of use, or if nothing has used
     /// it for so many days; then it is retired too. A prediction was of use if it is kept.
+    ///
+    /// Two things can still change that: one that was of no use can turn out to be, if the owner has brought it back, and it
+    /// is open again once the run is taken back that one was of use in.
     pub(crate) async fn judge_dreams(&self, now: OffsetDateTime, timezone: &str) -> Result<bool, Error> {
         let (at, settled) = (now.to_offset(UtcOffset::UTC), now - SETTLES);
         let mut tx = self.write().await?;
@@ -57,13 +67,30 @@ impl Store {
             at
         );
         let mut judged = forecasts.execute(&mut *tx).await?.rows_affected();
+        let open_again = sqlx::query!(
+            "UPDATE dreamt INDEXED BY dreamt_proved SET judged_at = NULL, useful = NULL, run_id = NULL
+             WHERE run_id IS NOT NULL AND EXISTS (SELECT 1 FROM unlearned_runs u WHERE u.run_id = dreamt.run_id)"
+        );
+        judged += open_again.execute(&mut *tx).await?.rows_affected();
         let used = sqlx::query!(
-            "UPDATE dreamt INDEXED BY dreamt_open SET judged_at = ?1, useful = 1 WHERE judged_at IS NULL AND kind = 'memory'
+            "UPDATE dreamt INDEXED BY dreamt_open SET judged_at = ?1, useful = 1, run_id = (
+               SELECT MIN(run_id) FROM good_uses WHERE memory = dreamt.item AND julianday(ended_at) <= julianday(?2))
+             WHERE judged_at IS NULL AND kind = 'memory'
                AND EXISTS (SELECT 1 FROM good_uses WHERE memory = dreamt.item AND julianday(ended_at) <= julianday(?2))",
             at,
             settled
         );
         judged += used.execute(&mut *tx).await?.rows_affected();
+        let brought_back = sqlx::query!(
+            "UPDATE dreamt INDEXED BY dreamt_useless SET judged_at = ?1, useful = 1, run_id = (
+               SELECT MIN(run_id) FROM good_uses WHERE memory = dreamt.item AND julianday(ended_at) <= julianday(?2))
+             WHERE judged_at IS NOT NULL AND useful IS NOT 1 AND kind = 'memory'
+               AND EXISTS (SELECT 1 FROM memories WHERE id = dreamt.item AND state = 'active')
+               AND EXISTS (SELECT 1 FROM good_uses WHERE memory = dreamt.item AND julianday(ended_at) <= julianday(?2))",
+            at,
+            settled
+        );
+        judged += brought_back.execute(&mut *tx).await?.rows_affected();
         judged += judge_gone(&mut tx, at).await?;
         let is_something = judged > 0 || retire_unused(&mut tx, now, timezone).await?;
         if is_something {
@@ -83,10 +110,14 @@ impl Store {
     }
 
     /// The next recipe of one of these phases that is to be replaced.
-    pub(crate) async fn next_replacing(&self, phases: &[PhaseName]) -> Result<Option<Replacing>, Error> {
+    pub(crate) async fn next_replacing(
+        &self,
+        phases: &[PhaseName],
+        now: OffsetDateTime,
+    ) -> Result<Option<Replacing>, Error> {
         let mut tx = self.pool.begin().await?;
         for phase in phases {
-            if let Some(found) = replacing(&mut tx, *phase).await? {
+            if let Some(found) = replacing(&mut tx, *phase, now).await? {
                 return Ok(Some(found));
             }
         }
@@ -180,19 +211,19 @@ async fn judge_gone(db: &mut SqliteConnection, at: OffsetDateTime) -> Result<u64
     Ok(gone.len() as u64)
 }
 
-/// Retires the next dream that nothing has relied on for so many days. Only days count on which that could have been
+/// Retires the next dream that nothing good has relied on for so many days. Only days count on which that could have been
 /// otherwise: a run of the owner had memories and a judge was asked about them, and Kuang has dreamt in the night before.
 async fn retire_unused(db: &mut SqliteConnection, now: OffsetDateTime, timezone: &str) -> Result<bool, Error> {
     let shortest = now - Duration::days(i64::from(DREAM_UNUSED));
     // All of these times are saved in the same form, so the greatest text is the latest day.
     let open = sqlx::query!(
         r#"SELECT m.id AS "id!", MAX(m.created_at,
-                    COALESCE((SELECT MAX(r.created_at) FROM effects e CROSS JOIN runs r ON r.id = e.run_id
-                              WHERE e.kind = 'memory' AND e.item = m.id AND e.relied), ''),
                     COALESCE((SELECT MAX(h.created_at) FROM changed c CROSS JOIN changes h ON h.id = c.change_id
                               WHERE c.kind = 'memory' AND c.item = m.id), '')) AS "since!: OffsetDateTime"
            FROM dreamt w INDEXED BY dreamt_open CROSS JOIN memories m ON m.id = w.item
-           WHERE w.judged_at IS NULL AND w.kind = 'memory' AND m.state = 'active' AND NOT m.stated"#
+           WHERE w.judged_at IS NULL AND w.kind = 'memory' AND m.state = 'active' AND NOT m.stated
+             -- That one only waits for what the owner writes next.
+             AND NOT EXISTS (SELECT 1 FROM good_uses WHERE memory = m.id)"#
     );
     let mut open = open.fetch_all(&mut *db).await?;
     open.retain(|row| row.since <= shortest);
@@ -231,14 +262,19 @@ async fn days_of_use(
     Ok(used.into_iter().filter(|day| nights.contains(&day.to_string())).collect())
 }
 
-async fn replacing(db: &mut SqliteConnection, phase: PhaseName) -> Result<Option<Replacing>, Error> {
+async fn replacing(
+    db: &mut SqliteConnection,
+    phase: PhaseName,
+    now: OffsetDateTime,
+) -> Result<Option<Replacing>, Error> {
     // What is of use is known sooner than what is of none. So the results of the newest dreams look better than they are, and
-    // a recipe that is new would always win. They wait until all from before them are there.
+    // a recipe that is new would always win. They wait until all from before them are there, but not for ever.
+    let since = now - Duration::days(DREAM_OPEN);
     let rows = sqlx::query!(
         r#"WITH open(dream) AS (
              SELECT MIN(w.dream_id) FROM dreamt w INDEXED BY dreamt_open CROSS JOIN dreams d ON d.id = w.dream_id
              CROSS JOIN recipes r ON r.id = d.recipe_id
-             WHERE w.judged_at IS NULL AND r.phase = ?1 AND (w.kind <> 'memory'
+             WHERE w.judged_at IS NULL AND r.phase = ?1 AND julianday(d.created_at) >= julianday(?2) AND (w.kind <> 'memory'
                OR EXISTS (SELECT 1 FROM memories WHERE id = w.item AND state <> 'replaced')
                  AND NOT EXISTS (SELECT 1 FROM merged_from WHERE memory = w.item)))
            SELECT r.id AS "id!", r.settings AS "settings: Json<RecipeSettings>", r.prompt, r.parent, r.why,
@@ -248,23 +284,26 @@ async fn replacing(db: &mut SqliteConnection, phase: PhaseName) -> Result<Option
                   (SELECT COUNT(*) FROM dreams d CROSS JOIN judged_dreamt w ON w.dream_id = d.id WHERE d.recipe_id = r.id
                      AND w.useful = 0 AND d.id < COALESCE((SELECT dream FROM open), d.id + 1)) AS "useless!: u32"
            FROM recipes r WHERE r.phase = ?1 ORDER BY r.id"#,
-        phase
+        phase,
+        since
     );
     let (mut in_use, mut had, mut judged) = (Vec::new(), Vec::new(), 0);
     for row in rows.fetch_all(&mut *db).await? {
         judged += row.useful + row.useless;
-        had.push((row.settings.0, row.prompt.clone()));
-        if row.state == RecipeState::Active {
+        let is_in_use = row.state == RecipeState::Active;
+        had.push(Had { settings: row.settings.0, prompt: row.prompt.clone(), is_in_use });
+        if is_in_use {
             let (id, settings, prompt, parent, why) = (row.id, row.settings.0, row.prompt, row.parent, row.why);
             let recipe = Recipe { id, phase, settings, prompt, parent, why };
             let counts = Counts { good: row.useful.into(), bad: row.useless.into() };
             in_use.push(Counted { recipe, counts });
         }
     }
-    // Also of one that was undone: what has led to it does not lead to another one.
+    // Also of one that was undone: what has led to it does not lead to another one. Unusable answers say nothing about results,
+    // so these still count after them.
     let last = sqlx::query_scalar!(
         r#"SELECT COALESCE(MAX(measured ->> 'judged'), 0) AS "judged!: u32" FROM acts
-           WHERE loop = 'dreams' AND act = 'replace' AND item IN (SELECT id FROM recipes WHERE phase = ?)"#,
+           WHERE loop = 'dreams' AND act = 'replace' AND measured ->> 'unusable' IS NULL AND item IN (SELECT id FROM recipes WHERE phase = ?)"#,
         phase
     );
     let last = last.fetch_one(&mut *db).await?;
@@ -295,20 +334,19 @@ async fn replacing(db: &mut SqliteConnection, phase: PhaseName) -> Result<Option
     Ok(Some(Replacing { phase, gone, best, had, measured }))
 }
 
-/// The place of a recipe that has written nothing that can be used for so many times in a row, and that of the best among the
-/// others. Not if the others have written nothing either in that time: then it is the memories or the model, and not the
-/// recipe.
+/// The place of a recipe of whose last answers nothing could be used, and that of the best among the others. Also if it is the
+/// best itself: it would have most of the requests, and nothing would come of the phase. Not if nothing of the others could be
+/// used either in that time: then it is the memories or the model, and not the recipe.
 async fn without_answers(
     db: &mut SqliteConnection,
     phase: PhaseName,
     in_use: &[Counted],
 ) -> Result<Option<(usize, usize)>, Error> {
-    for (place, Counted { recipe, counts }) in in_use.iter().enumerate() {
+    for (place, Counted { recipe, .. }) in in_use.iter().enumerate() {
         let last = sqlx::query!(
-            r#"SELECT COUNT(*) AS "asked!: u32", COALESCE(SUM(status = 'done'), 0) AS "wrote!: u32",
-                      COALESCE(MIN(id), 0) AS "first!: i64"
+            r#"SELECT COALESCE(SUM(status <> 'done'), 0) AS "unusable!: u32", COALESCE(MIN(id), 0) AS "first!: i64"
                FROM (SELECT id, status FROM dreams INDEXED BY dreams_answered
-                     WHERE recipe_id = ?1 AND NOT is_away AND id > (
+                     WHERE recipe_id = ?1 AND NOT is_away AND (status <> 'nothing' OR is_refused) AND id > (
                        SELECT COALESCE(MAX(measured ->> 'last_dream'), 0) FROM acts
                        WHERE loop = 'dreams' AND act = 'replace' AND measured ->> 'gone' = ?1)
                      ORDER BY id DESC LIMIT ?2)"#,
@@ -316,26 +354,23 @@ async fn without_answers(
             DREAM_UNUSABLE
         );
         let last = last.fetch_one(&mut *db).await?;
-        if last.asked < DREAM_UNUSABLE || last.wrote > 0 {
+        if last.unusable < DREAM_UNUSABLE {
             continue;
         }
         let others = in_use.iter().enumerate().filter(|(other, _)| *other != place);
         // The first one of those that are equal.
         let best = others.rev().max_by(|(_, a), (_, b)| dream_mean(a.counts).total_cmp(&dream_mean(b.counts)));
-        let Some((best, of_best)) = best else { continue };
-        let is_known = counts.good + counts.bad >= f64::from(DREAM_FEWEST);
-        if is_known && dream_mean(*counts) > dream_mean(of_best.counts) {
-            continue;
-        }
-        let others_wrote = sqlx::query_scalar!(
-            r#"SELECT EXISTS (SELECT 1 FROM recipes r CROSS JOIN dreams d INDEXED BY dreams_answered ON d.recipe_id = r.id
-                              WHERE r.phase = ? AND r.id <> ? AND NOT d.is_away AND d.id > ? AND d.status = 'done')
-                 AS "is!: bool""#,
+        let Some((best, _)) = best else { continue };
+        let others = sqlx::query!(
+            r#"SELECT COUNT(*) AS "all!: i64", COALESCE(SUM(d.status = 'done'), 0) AS "done!: i64"
+               FROM recipes r CROSS JOIN dreams d INDEXED BY dreams_answered ON d.recipe_id = r.id
+               WHERE r.phase = ? AND r.id <> ? AND NOT d.is_away AND (d.status <> 'nothing' OR d.is_refused) AND d.id > ?"#,
             phase,
             recipe.id,
             last.first
         );
-        if others_wrote.fetch_one(&mut *db).await? {
+        let others = others.fetch_one(&mut *db).await?;
+        if others.all == 0 || others.done > 0 {
             return Ok(Some((place, best)));
         }
     }

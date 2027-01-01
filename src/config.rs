@@ -288,9 +288,14 @@ impl Settings {
         self.evolution.enabled && self.memory.enabled && self.decision.as_ref().is_some_and(|decision| decision.active)
     }
 
-    /// Dreams are judged by how the runs that use them went, so without that there are none.
     pub(crate) fn dreams(&self) -> bool {
         self.evolution.enabled && self.evolution.dreams
+    }
+
+    /// Whether it also makes memories. Of use is one that an answer has relied on. If nobody is asked about that, they would
+    /// only become more and more.
+    pub(crate) fn dreams_of_memories(&self) -> bool {
+        self.dreams() && self.memory.enabled && self.looks_back()
     }
 
     /// Nothing is left out for a loop that does not run: an answer without what was learned costs something.
@@ -1037,6 +1042,17 @@ mod tests {
         assert_eq!(of(&settings), (0.1, 0.0));
         settings.evolution.enabled = false;
         assert_eq!(of(&settings), (0.0, 0.0));
+    }
+
+    #[test]
+    fn memories_are_dreamt_only_if_somebody_is_asked_what_became_of_them() {
+        let mut settings = Settings::default();
+        assert!(settings.dreams_of_memories());
+        settings.checks.answers = false;
+        assert!(settings.dreams() && !settings.dreams_of_memories());
+        settings.checks.answers = true;
+        settings.memory.enabled = false;
+        assert!(!settings.dreams_of_memories());
     }
 
     #[test]

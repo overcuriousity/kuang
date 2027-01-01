@@ -317,7 +317,7 @@ impl Service {
             store.useful_dreams(since).await?,
             DREAM_JUDGED,
             ["dream", "turned out to be of use."],
-            "It begins once an answer has relied on a dream, or a prediction was checked often enough.",
+            "It begins once an answer has relied on a dream, or none has for 28 days, or a prediction was checked often enough.",
             self.last_act(Loop::Dreams).await?,
         );
         let mut left_out = Vec::new();

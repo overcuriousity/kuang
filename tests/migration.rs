@@ -418,6 +418,7 @@ async fn every_reference_names_a_table_that_is_there() {
         ("drafts", "version_id", "skill_versions"),
         ("dreams", "recipe_id", "recipes"),
         ("dreamt", "dream_id", "dreams"),
+        ("dreamt", "run_id", "runs"),
         ("dreamt_from", "dream_id", "dreams"),
         ("dreamt_from", "memory_id", "memories"),
         ("early_reactions", "chat_id", "chats"),

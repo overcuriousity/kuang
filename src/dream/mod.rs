@@ -297,8 +297,9 @@ impl Dreams {
         }
         store.begin_dream(night).await?;
         let of = DreamOf { night, recipe: recipe.id, material: &material.memories, outside: material.outside };
+        let prompt = recipe.text(prompt);
         let asked = Question {
-            system: &recipe.text(prompt),
+            system: &prompt,
             text: material.text.clone(),
             schema: &material.schema,
             max_tokens: backends.longest_answer(MAX_TOKENS),
@@ -314,8 +315,15 @@ impl Dreams {
                 return if is_away { gone() } else { Ok(Went::Passed) };
             }
         };
+        // There is often nothing to find, and then it is right to say so.
+        let says_something = object.as_ref().is_none_or(|answer| !is_empty(answer));
         let written = object.map(|answer| phase.read(&answer, material)).unwrap_or_default();
-        let written = self.new_ones(written, prompt, recipe.settings.most, now).await?;
+        let (written, has_room) = self.new_ones(written, &prompt, recipe.settings.most, now).await?;
+        if written.is_empty() && says_something && has_room {
+            store.refuse_dream(of, &backend, usage, now).await?;
+            tracing::info!(night, recipe = recipe.id, "nothing of a dream can be used");
+            return Ok(Went::Dreamt);
+        }
         let saved = store.save_dream(of, &backend, usage, &written, now).await?;
         tracing::info!(night, recipe = recipe.id, saved, "Kuang has dreamt");
         Ok(Went::Dreamt)
@@ -323,14 +331,15 @@ impl Dreams {
 
     /// At most so many of these, without what can be no memory, what the prompt has as an example, and what nearly equals a
     /// memory, in whatever state that is, or an earlier one of these. Nor is anything expected twice, or soon after it was
-    /// dropped.
+    /// dropped. False if one was only left out because enough is expected already.
     async fn new_ones(
         &self,
         written: Vec<Written>,
         prompt: &str,
         most: u32,
         now: OffsetDateTime,
-    ) -> Result<Vec<Written>, Error> {
+    ) -> Result<(Vec<Written>, bool), Error> {
+        let mut has_all_room = true;
         // Reading the JSON can have uncovered a secret that was written with escapes.
         let clean = |text: &str| self.parts.redactor.clean_hidden(text);
         let mut written: Vec<Written> = written.into_iter().filter_map(|of| fit(of, prompt, clean)).collect();
@@ -353,7 +362,9 @@ impl Dreams {
             written.retain(|written| {
                 let Written::Forecast(form) = written else { return true };
                 let has_room = open < FORECAST_OPEN && (!form.is_weekly() || weekly < FORECAST_WEEKLY);
-                let is_new = has_room && !known.iter().any(|known| known.is_near(form));
+                let is_known = known.iter().any(|known| known.is_near(form));
+                has_all_room &= has_room || is_known;
+                let is_new = has_room && !is_known;
                 if is_new {
                     open += 1;
                     weekly += usize::from(form.is_weekly());
@@ -363,13 +374,24 @@ impl Dreams {
             });
         }
         written.truncate(most as usize);
-        Ok(written)
+        Ok((written, has_all_room))
     }
 }
 
 /// The error, after which it is tried again. Once that has happened too often in a row, the night has no more dreams.
 fn unless_too_often(away: u32, error: Error) -> Result<Went, Error> {
     if away < DREAM_AWAY { Err(error) } else { Ok(Went::Away(AWAY.to_owned())) }
+}
+
+/// Whether an answer says that there is nothing. What it names beside an empty text does not count.
+fn is_empty(answer: &Value) -> bool {
+    match answer {
+        Value::Null => true,
+        Value::String(text) => text.trim().is_empty(),
+        Value::Array(all) => all.iter().all(is_empty),
+        Value::Object(all) => all.get("text").map_or_else(|| all.values().all(is_empty), is_empty),
+        Value::Bool(_) | Value::Number(_) => false,
+    }
 }
 
 /// What can be a memory, or be said in a prompt, at all.

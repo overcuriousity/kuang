@@ -264,7 +264,7 @@ async fn the_server_makes_the_recipes_only_if_it_dreams() {
 fn known(id: i64, phase: PhaseName, useful: u32, useless: u32) -> Known {
     let settings = RecipeSettings { seeds: 8, low: 0.3, high: 0.6, most: 5, days_back: 30 };
     let recipe = Recipe { id, phase, settings, prompt: String::new(), parent: None, why: String::new() };
-    Known { recipe, useful, useless }
+    Known { recipe, useful, useless, empty: 0 }
 }
 
 fn ids(drawn: &[Recipe]) -> Vec<i64> {
@@ -305,6 +305,17 @@ fn a_recipe_that_is_of_use_gets_at_least_three_times_as_many_requests() {
     assert_eq!(counts.values().sum::<i32>(), 200 * 12);
 }
 
+/// A night has only so many requests, so what counts is how many of them bring something.
+#[test]
+fn answers_without_anything_lower_the_share_of_a_recipe() {
+    let of_use = Known { empty: 300, ..known(1, PhaseName::Association, 9, 1) };
+    let recipes =
+        Recipes { requests: 1000, known: vec![of_use, known(2, PhaseName::Association, 2, 8)], last: BTreeMap::new() };
+    let drawn = ids(&recipes.draw(date(2026, 12, 10), &mut Random::seeded("x")));
+    let count = drawn.iter().filter(|id| **id == 1).count();
+    assert!(count < 100, "{count}");
+}
+
 #[test]
 fn a_phase_without_a_request_for_seven_nights_goes_first() {
     let known = vec![
@@ -337,15 +348,17 @@ async fn what_became_of_dreams_and_when_a_phase_had_its_last_request_is_known_fr
     let b = bench(nowhere()).await;
     b.run(
         "INSERT INTO dreams (id, recipe_id, night, status, created_at) VALUES
-           (1, 2, '2026-12-01', 'done', ''), (2, 2, '2026-12-03', 'done', ''), (3, 4, '2026-12-02', 'failed', '');
+           (1, 2, '2026-12-01', 'done', ''), (2, 2, '2026-12-03', 'done', ''), (3, 4, '2026-12-02', 'failed', ''),
+           (4, 2, '2026-12-03', 'nothing', '');
+         INSERT INTO dreams (recipe_id, night, status, is_away, created_at) VALUES (2, '2026-12-03', 'failed', 1, '');
          INSERT INTO dreamt (dream_id, kind, item, useful) VALUES
            (1, 'memory', 1, 1), (1, 'memory', 2, 0), (2, 'memory', 3, 1), (2, 'memory', 4, NULL), (2, 'forecast', 1, 1);
          UPDATE recipes SET state = 'replaced' WHERE id = 1",
     )
     .await;
     let recipes = b.t.store.recipes(&[PhaseName::Association, PhaseName::Schema], 5).await.unwrap();
-    let found: Vec<_> = recipes.known.iter().map(|of| (of.recipe.id, of.useful, of.useless)).collect();
-    assert_eq!(found, [(2, 3, 1), (3, 0, 0), (4, 0, 0), (5, 0, 0), (6, 0, 0)]);
+    let found: Vec<_> = recipes.known.iter().map(|of| (of.recipe.id, of.useful, of.useless, of.empty)).collect();
+    assert_eq!(found, [(2, 3, 1, 1), (3, 0, 0, 0), (4, 0, 0, 1), (5, 0, 0, 0), (6, 0, 0, 0)]);
     let last = [(PhaseName::Association, date(2026, 12, 3)), (PhaseName::Schema, date(2026, 12, 2))];
     assert_eq!((recipes.requests, recipes.last), (5, BTreeMap::from(last)));
 }
@@ -577,7 +590,7 @@ async fn nothing_is_made_from_a_memory_that_was_taken_out_of_use_while_the_model
     b.requests = 1;
     b.t.store.delete_memory(b.memories[0]).await.unwrap();
     b.night(NOW).await;
-    assert_eq!(b.texts("SELECT status FROM dreams").await, ["nothing"]);
+    assert_eq!(b.texts("SELECT status || is_refused FROM dreams").await, ["nothing0"], "the recipe has done its part");
     assert_eq!(b.numbers("SELECT COUNT(*) FROM memories WHERE source = 'dream'").await, [0]);
 }
 
@@ -1022,6 +1035,44 @@ async fn what_nearly_equals_a_memory_an_example_or_another_dream_is_not_saved() 
         "Would rather repair than replace.",
     ];
     assert_eq!(b.dreamt().await.iter().map(|text| text.replace('\u{200b}', "")).collect::<Vec<_>>(), expected);
+}
+
+#[tokio::test]
+async fn an_answer_without_anything_is_a_fair_one_and_one_that_cannot_be_used_is_not() {
+    let server = ModelServer::start().await;
+    let mut b = dreaming(server.url(), &without_vectors()).await;
+    b.phases = vec![PhaseName::Association];
+    let known =
+        json!({"dreams": [{"from": [1, 2], "text": "The user has little time in the morning because of rowing."}]});
+    let of_nothing = json!({"dreams": [{"from": [1], "text": " "}]});
+    for (night, (answer, is_refused)) in (1..).zip([
+        (json!({"dreams": []}).to_string(), 0),
+        ("{}".to_owned(), 0),
+        (of_nothing.to_string(), 0),
+        (known.to_string(), 1),
+        ("I had no dream.".to_owned(), 1),
+    ]) {
+        b.run("DELETE FROM dream_nights; DELETE FROM dreamt_from").await;
+        server.reply(Reply::Text(answer.clone()));
+        b.requests = 1;
+        b.night(NOW + DAY * night).await;
+        let found = b.texts("SELECT status || is_refused FROM dreams ORDER BY id").await;
+        assert_eq!(i32::try_from(found.len()).unwrap(), night, "{answer}");
+        assert_eq!(found.last(), Some(&format!("nothing{is_refused}")), "{answer}");
+    }
+}
+
+#[tokio::test]
+async fn an_example_in_the_task_of_a_recipe_is_not_saved_either() {
+    let server = ModelServer::start().await;
+    let mut b = dreaming(server.url(), &without_vectors()).await;
+    (b.requests, b.phases) = (1, vec![PhaseName::Association]);
+    b.run("UPDATE recipes SET prompt = 'Find it, such as \"Counts the steps of each stairway.\"'").await;
+    let of = |text: &str| json!({"from": [1, 2], "text": text});
+    let answer = json!({"dreams": [of("Counts the steps of each stairway."), of("Plans each journey weeks ahead.")]});
+    server.reply(Reply::Text(answer.to_string()));
+    b.night(NOW).await;
+    assert_eq!(b.dreamt().await, ["Plans each journey weeks ahead."]);
 }
 
 #[tokio::test]
