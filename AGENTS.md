@@ -367,6 +367,7 @@ Each chat of a messenger has a thread (`chats`). What arrives is saved in `recei
 ## Commands
 
 - `cargo test`
+- While working on one thing, `cargo test --test <file>` with incremental builds left on: with `CARGO_INCREMENTAL=0` an edit in `src/` takes about five times as long to build. All test programs with their incremental data take about 60 GB, so if the disk is short, switch it off only for the whole suite, or run that in batches.
 - `node --test 'assets/*.test.mjs'`
 - `cargo fmt --all --check`
 - `cargo clippy --all-targets --all-features -- -D warnings`
