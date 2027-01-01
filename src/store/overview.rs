@@ -36,6 +36,14 @@ pub(crate) struct Went {
     pub(crate) all: u32,
 }
 
+/// How often something went well that one run can count for several times.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Compared {
+    pub(crate) went: Went,
+    /// Different ones.
+    pub(crate) runs: u32,
+}
+
 /// What can be left out of a prompt by chance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Learned {
@@ -122,9 +130,10 @@ impl Store {
     }
 
     /// Of all memories, or all skills, that could be left out of prompts since then: how runs went that were given one, and
-    /// those from which it was left out by itself. A run counts once for each of them. Those from which a whole source was
+    /// those from which it was left out by itself. A run counts once for each of them, so it can be on
+    /// both sides; it is also said how many different runs there are on each. Those from which a whole source was
     /// left out are another comparison.
-    pub(crate) async fn went_without(&self, kind: Learned, since: OffsetDateTime) -> Result<(Went, Went), Error> {
+    pub(crate) async fn went_without(&self, kind: Learned, since: OffsetDateTime) -> Result<[Compared; 2], Error> {
         let kind = match kind {
             Learned::Memories => "memory",
             Learned::Skills => "skill",
@@ -133,6 +142,8 @@ impl Store {
             r#"SELECT COUNT(*) FILTER (WHERE NOT s.withheld) AS "all_with!: u32",
                       COUNT(*) FILTER (WHERE NOT s.withheld AND r.verdict = 'met') AS "well_with!: u32",
                       COUNT(*) FILTER (WHERE s.withheld) AS "all_without!: u32",
+                      COUNT(DISTINCT CASE WHEN NOT s.withheld THEN r.id END) AS "runs_with!: u32",
+                      COUNT(DISTINCT CASE WHEN s.withheld THEN r.id END) AS "runs_without!: u32",
                       COUNT(*) FILTER (WHERE s.withheld AND r.verdict = 'met') AS "well_without!: u32"
                FROM runs r INDEXED BY runs_judged CROSS JOIN shown s ON s.run_id = r.id AND s.kind = ?2
                WHERE r.verdict IN ('met','not_met') AND julianday(r.ended_at) >= julianday(?1) AND r.kind <> 'nightly'
@@ -142,8 +153,10 @@ impl Store {
             kind
         );
         let row = row.fetch_one(&self.pool).await?;
-        let with = Went { well: row.well_with, all: row.all_with };
-        Ok((with, Went { well: row.well_without, all: row.all_without }))
+        Ok([
+            Compared { went: Went { well: row.well_with, all: row.all_with }, runs: row.runs_with },
+            Compared { went: Went { well: row.well_without, all: row.all_without }, runs: row.runs_without },
+        ])
     }
 
     /// How often judges have said what somebody with a better word said of the same run.

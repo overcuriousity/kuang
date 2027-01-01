@@ -1,0 +1,28 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT COUNT(*) AS \"all!: u32\", COALESCE(SUM(wrong), 0) AS \"wrong!: u32\" FROM (\n                 SELECT CASE WHEN r.threshold IS NULL OR o.probability IS NULL THEN o.said\n                             ELSE o.probability >= r.threshold END AS wrong\n                 FROM observations o LEFT JOIN judge_rates r\n                   ON r.judge = o.judge AND r.question = o.question AND r.wording = o.wording\n                 WHERE o.judge = ? AND o.question = 'misled' AND o.wording = ? AND o.example IS NOT NULL AND NOT o.truth)\n               WHERE wrong IS NOT NULL",
+  "describe": {
+    "columns": [
+      {
+        "name": "all!: u32",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "wrong!: u32",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "f4e9e3b47beee4b95a9b97b0ad3148c0cfdf0ab628ef41b53fbea6b391de94c2"
+}

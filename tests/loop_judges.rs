@@ -984,12 +984,12 @@ async fn a_second_language_model_that_has_answered_about_memories_is_measured_an
     measure(&f).await;
     is_poor_at_memories(&f).await;
     let memory = boat(&f).await;
-    for _ in 0..6 {
+    for _ in 0..8 {
         misled(&f, memory).await;
     }
     let job = effects(&f);
     while job.next(now()).await.unwrap() == Did::Something {}
-    assert_eq!(count(&f, "SELECT COUNT(*) FROM effects WHERE judge LIKE 'm2 %, m2 %' AND misled").await, 6);
+    assert_eq!(count(&f, "SELECT COUNT(*) FROM effects WHERE judge LIKE 'm2 %, m2 %' AND misled").await, 8);
     // And of a skill, whose judge gives one answer.
     let caused = wording_now(&f, Matter::Caused).await;
     for sql in [

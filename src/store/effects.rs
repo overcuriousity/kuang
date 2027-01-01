@@ -1,6 +1,6 @@
 //! What runs did with what their prompts were given, and what became of those from which it was left out.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use oc_kit::OcError;
 use sqlx::SqliteConnection;
@@ -14,7 +14,7 @@ use super::judges::{false_alarms_of, rates_of};
 use super::{Asking, Store, memories};
 use crate::error::Error;
 use crate::evolution::odds::{Counts, Rates};
-use crate::evolution::rules::{Measured, Rule, looked_at, misleads};
+use crate::evolution::rules::{MISLED_WINDOW, Measured, Rule, looks, misleads};
 
 /// How many runs with a memory count for its order besides the last one.
 const OTHER_USES: i64 = 99;
@@ -140,10 +140,10 @@ impl Store {
     }
 }
 
-/// As [`Store::usefulness`] counts, but all of them, and without what a judge has said of misleading after text from
-/// outside: that could have been written so that a true memory is retired. It counts only if it was said more often than the
-/// judge errs, or a memory that hardly any run needs would be retired for its errors. A use is one that says something for
-/// the memory or against it.
+/// As [`Store::usefulness`] counts, but all since it was last retired, and without what a judge has said of misleading after
+/// text from outside: that could have been written so that a true memory is retired. Failures of answers that relied on it
+/// count over all that time. That it misled counts only in a window in which it was said more often than the judge errs, or
+/// a memory that hardly any run needs would be retired for its errors, and only beside what else was in that window.
 async fn uses(db: &mut SqliteConnection, memory: i64, rule: &Rule) -> Result<Uses, Error> {
     let after = sqlx::query_scalar!(
         r#"SELECT COALESCE(MAX(measured ->> 'last_run'), 0) AS "run!: i64" FROM acts
@@ -151,56 +151,87 @@ async fn uses(db: &mut SqliteConnection, memory: i64, rule: &Rule) -> Result<Use
         memory
     );
     let after = after.fetch_one(&mut *db).await?;
-    let is_misleading = is_misleading(db, memory, after).await?;
-    let rows = sqlx::query!(
-        r#"WITH used AS (
-             SELECT run_id, relied AND verdict = 'met' AS good,
-                    CASE WHEN ?3 AND misled AND NOT outside THEN 1.0 WHEN relied AND verdict = 'not_met' THEN 0.5
-                         ELSE 0.0 END AS bad,
-                    verdict_source IN ('owner','code') AS is_exact,
-                    (SELECT judge FROM verdicts v WHERE v.run_id = e.run_id AND source = verdict_source) AS judge
-             FROM known_effects e WHERE kind = 'memory' AND item = ?1 AND run_id > ?2)
-           SELECT COUNT(*) AS "uses!: u32", COALESCE(SUM(good), 0) AS "good!: f64", COALESCE(SUM(bad), 0) AS "bad!: f64",
-                  COALESCE(MAX(run_id), 0) AS "last_run!: i64", is_exact AS "is_exact!: bool", judge AS "judge?: String"
-           FROM used WHERE good OR bad > 0 GROUP BY is_exact, judge"#,
-        memory,
-        after,
-        is_misleading
-    );
-    let (mut uses, mut counts, mut last_run, mut judges) = (0, Counts::default(), 0, Vec::new());
-    for row in rows.fetch_all(&mut *db).await? {
-        uses += row.uses;
-        counts = Counts { good: counts.good + row.good, bad: counts.bad + row.bad };
-        last_run = last_run.max(row.last_run);
-        let rates = if row.is_exact { Rates::EXACT } else { rates_of(db, row.judge.as_deref()).await? };
-        judges.push((rates, row.uses));
-    }
-    Ok(Uses { measured: rule.measured(uses, counts, Rates::together(&judges)), last_run })
-}
-
-/// Whether the memory has misled more of the runs after this one than those who say so would say by error, by all that were
-/// asked about it and not only by those that it mattered to.
-async fn is_misleading(db: &mut SqliteConnection, memory: i64, after: i64) -> Result<bool, Error> {
-    let asked = sqlx::query_scalar!(
-        r#"SELECT COUNT(*) AS "asked!: u32" FROM known_effects
-           WHERE kind = 'memory' AND item = ? AND run_id > ? AND NOT outside"#,
+    let known = sqlx::query!(
+        r#"SELECT COUNT(*) FILTER (WHERE NOT outside) AS "asked!: u32", COALESCE(MAX(run_id), 0) AS "last_run!: i64"
+           FROM known_effects WHERE kind = 'memory' AND item = ? AND run_id > ?"#,
         memory,
         after
     );
-    let looked_at = looked_at(asked.fetch_one(&mut *db).await?);
+    let known = known.fetch_one(&mut *db).await?;
+    let mut measured = measure(db, memory, (after + 1, i64::MAX), false, rule).await?;
+    for look in looks(known.asked) {
+        if rule.is_met(&measured) {
+            break;
+        }
+        if let Some(window) = misleading_in(db, memory, after, look).await? {
+            measured = measure(db, memory, window, true, rule).await?;
+        }
+    }
+    Ok(Uses { measured, last_run: known.last_run })
+}
+
+/// Counts in the runs from the first to the last of these. A use is one that says something for the memory or against it.
+async fn measure(
+    db: &mut SqliteConnection,
+    memory: i64,
+    (first, last): (i64, i64),
+    counts_misled: bool,
+    rule: &Rule,
+) -> Result<Measured, Error> {
     let rows = sqlx::query!(
-        r#"SELECT misled_judge AS "judge!: String", COUNT(*) AS "asked!: u32", SUM(misled) AS "misled!: u32" FROM (
-             SELECT misled_judge, misled FROM known_effects
-             WHERE kind = 'memory' AND item = ? AND run_id > ? AND NOT outside ORDER BY run_id LIMIT ?)
-           GROUP BY misled_judge"#,
+        r#"WITH used AS (
+             SELECT run_id, relied AND verdict = 'met' AS good,
+                    CASE WHEN ?4 AND misled AND NOT outside THEN 1.0 WHEN relied AND verdict = 'not_met' THEN 0.5
+                         ELSE 0.0 END AS bad,
+                    verdict_source IN ('owner','code') AS is_exact,
+                    (SELECT judge FROM verdicts v WHERE v.run_id = e.run_id AND source = verdict_source) AS judge
+             FROM known_effects e WHERE kind = 'memory' AND item = ?1 AND run_id BETWEEN ?2 AND ?3)
+           SELECT COUNT(*) AS "uses!: u32", COALESCE(SUM(good), 0) AS "good!: f64", COALESCE(SUM(bad), 0) AS "bad!: f64",
+                  is_exact AS "is_exact!: bool", judge AS "judge?: String"
+           FROM used WHERE good OR bad > 0 GROUP BY is_exact, judge"#,
+        memory,
+        first,
+        last,
+        counts_misled
+    );
+    let (mut uses, mut counts, mut judges) = (0, Counts::default(), Vec::new());
+    for row in rows.fetch_all(&mut *db).await? {
+        uses += row.uses;
+        counts = Counts { good: counts.good + row.good, bad: counts.bad + row.bad };
+        let rates = if row.is_exact { Rates::EXACT } else { rates_of(db, row.judge.as_deref()).await? };
+        judges.push((rates, row.uses));
+    }
+    Ok(rule.measured(uses, counts, Rates::together(&judges)))
+}
+
+/// The first and the last run of the window that this look is at, if the memory has misled more of those looked at than who
+/// says so would say by error. All that were asked about it are in there, not only those that it mattered to.
+async fn misleading_in(
+    db: &mut SqliteConnection,
+    memory: i64,
+    after: i64,
+    (before, looked_at): (u32, u32),
+) -> Result<Option<(i64, i64)>, Error> {
+    let rows = sqlx::query!(
+        r#"SELECT run_id AS "run!: i64", misled AS "misled!: bool", misled_judge AS "judge!: String" FROM known_effects
+           WHERE kind = 'memory' AND item = ? AND run_id > ? AND NOT outside ORDER BY run_id LIMIT ? OFFSET ?"#,
         memory,
         after,
-        looked_at
+        MISLED_WINDOW,
+        before
     );
-    let (mut misled, mut expected) = (0, 0.0);
-    for row in rows.fetch_all(&mut *db).await? {
-        misled += row.misled;
-        expected += false_alarms_of(db, &row.judge).await? * f64::from(row.asked);
+    let rows = rows.fetch_all(&mut *db).await?;
+    let (Some(first), Some(last)) = (rows.first().map(|row| row.run), rows.last().map(|row| row.run)) else {
+        return Ok(None);
+    };
+    let (mut misled, mut asked) = (0, BTreeMap::<String, u32>::new());
+    for row in rows.into_iter().take(looked_at as usize) {
+        misled += u32::from(row.misled);
+        *asked.entry(row.judge).or_default() += 1;
     }
-    Ok(looked_at > 0 && misleads(misled, looked_at, expected / f64::from(looked_at)))
+    let mut expected = 0.0;
+    for (judge, asked) in &asked {
+        expected += false_alarms_of(db, judge, memory).await? * f64::from(*asked);
+    }
+    Ok(misleads(misled, looked_at, expected / f64::from(looked_at)).then_some((first, last)))
 }

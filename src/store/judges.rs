@@ -15,8 +15,10 @@ use super::{CheckAnswer, Question, Store, Verdict, VerdictSource};
 use crate::checks::{has_threshold, likeliest};
 use crate::error::Error;
 use crate::evolution::accuracy::{Observation, Tally, Weighed, better_threshold, filled_up, weighed};
-use crate::evolution::odds::Rates;
-use crate::evolution::rules::{Act, JUDGE_FEWEST, JUDGE_LAST, JUDGE_MARKED_EACH, JUDGE_REST_HOURS};
+use crate::evolution::odds::{Rates, at_most};
+use crate::evolution::rules::{
+    Act, JUDGE_FEWEST, JUDGE_LAST, JUDGE_MARKED_EACH, JUDGE_REST_HOURS, MISLED_CERTAINTY, MISLED_OTHERS,
+};
 
 /// Runs that are looked at in one transaction.
 const RUNS: usize = 50;
@@ -298,21 +300,40 @@ pub(super) async fn rates_of(db: &mut SqliteConnection, judge: Option<&str>) -> 
     }))
 }
 
-/// How often a judge, as `effects` names it, says by error that something harmless has misled a run.
-pub(super) async fn false_alarms_of(db: &mut SqliteConnection, judge: &str) -> Result<f64, Error> {
-    let assumed = 1.0 - Rates::ASSUMED.catches_bad;
-    let Some((judge, wording)) = judge.rsplit_once(' ') else { return Ok(assumed) };
-    let row = sqlx::query!(
-        "SELECT good_accepted, good, bad_caught, bad FROM judge_rates
-         WHERE judge = ? AND question = 'misled' AND wording = ?",
+/// How often at most a judge, as `effects` names it, says by error that this memory has misled a run: by the examples, and by
+/// what it says of all others. Both can only be too high, so the lower one counts.
+pub(super) async fn false_alarms_of(db: &mut SqliteConnection, judge: &str, memory: i64) -> Result<f64, Error> {
+    let examples = async {
+        let (judge, wording) = judge.rsplit_once(' ')?;
+        let row = sqlx::query!(
+            r#"SELECT COUNT(*) AS "all!: u32", COALESCE(SUM(wrong), 0) AS "wrong!: u32" FROM (
+                 SELECT CASE WHEN r.threshold IS NULL OR o.probability IS NULL THEN o.said
+                             ELSE o.probability >= r.threshold END AS wrong
+                 FROM observations o LEFT JOIN judge_rates r
+                   ON r.judge = o.judge AND r.question = o.question AND r.wording = o.wording
+                 WHERE o.judge = ? AND o.question = 'misled' AND o.wording = ? AND o.example IS NOT NULL AND NOT o.truth)
+               WHERE wrong IS NOT NULL"#,
+            judge,
+            wording
+        );
+        Some(row.fetch_one(&mut *db).await)
+    };
+    let by_examples = match examples.await.transpose()? {
+        Some(row) if row.all > 0 => at_most(row.wrong, row.all, MISLED_CERTAINTY),
+        _ => 1.0 - Rates::ASSUMED.catches_bad,
+    };
+    // A text from outside could have been written so that it says yes of all.
+    let others = sqlx::query!(
+        r#"SELECT COUNT(*) AS "all!: u32", COALESCE(SUM(misled), 0) AS "wrong!: u32" FROM (
+             SELECT e.misled FROM effects e INDEXED BY effects_misled CROSS JOIN runs r ON r.id = e.run_id
+             WHERE e.kind = 'memory' AND e.judge_2 = ? AND e.item <> ? AND NOT r.outside
+             ORDER BY e.run_id DESC LIMIT ?)"#,
         judge,
-        wording
+        memory,
+        MISLED_OTHERS
     );
-    let row = row.fetch_optional(db).await?;
-    Ok(row.map_or(assumed, |row| {
-        Tally { good_accepted: row.good_accepted, good: row.good, bad_caught: row.bad_caught, bad: row.bad }
-            .false_alarms()
-    }))
+    let others = others.fetch_one(db).await?;
+    Ok(by_examples.min(at_most(others.wrong, others.all, MISLED_CERTAINTY)))
 }
 
 /// Notes anew what judges have said in this run beside what is right, and gives those of whom something has changed.

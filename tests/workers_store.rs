@@ -1072,6 +1072,7 @@ async fn neither_the_keeper_nor_a_run_reads_through_all_that_has_ever_run() {
         "asked_runs_",
         "messages_spoken",
         "observations_newest",
+        "effects_misled",
         "runs_judged",
         "checks_given",
         "runs_ended",

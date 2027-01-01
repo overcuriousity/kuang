@@ -73,14 +73,30 @@ impl Rule {
 pub const MEMORY_HARMS: Rule = Rule { line: 0.5, certainty: 0.95, fewest: 4, act: Act::Retire };
 
 /// How likely it may be that a judge has said only by its errors of so many runs that a memory misled them. With more, that
-/// counts for nothing. There is one look after 4 runs, 8, 16 and so on, so up to 2,047 runs all of them together are wrong
-/// about less than 5% of the memories that mislead nobody.
-pub const MISLED_BY_ERROR: f64 = 0.005;
+/// counts for nothing. There are six looks at each window, and all of them in a year are wrong about less than 5% of the
+/// memories that mislead nobody (`tests/regulation.rs`).
+pub const MISLED_BY_ERROR: f64 = 0.002;
 
-/// How many of the runs that a judge was asked about, from the first one on, are looked at for that. Looking at each new
-/// one would find a streak in nearly every memory in time.
-pub fn looked_at(asked: u32) -> u32 {
-    if asked < MEMORY_HARMS.fewest { 0 } else { 1 << asked.ilog2() }
+/// So many runs that a judge was asked about are looked at together, and then the next ones by themselves. Otherwise a
+/// memory that was true for a year would stay for another one after it went out of date.
+pub const MISLED_WINDOW: u32 = 128;
+
+/// How certain it must be that the judge errs no more often than is assumed. It was asked about few examples.
+pub const MISLED_CERTAINTY: f64 = 0.9;
+
+/// So many of its newest answers about other memories show how often it errs. Most memories mislead nobody, so it does not
+/// do so more often than it says yes there.
+pub const MISLED_OTHERS: u32 = 1_000;
+
+/// How many of the runs that a judge was asked about come before those that are looked at, and how many these are. That is
+/// after 4 runs of a window, 8, 16 and so on, because looking at each new one would find a streak in nearly every memory in
+/// time. The window before is there too: its last look would be missed if the next run is weighed together with its last.
+pub fn looks(asked: u32) -> impl Iterator<Item = (u32, u32)> {
+    let before = asked.saturating_sub(1) / MISLED_WINDOW * MISLED_WINDOW;
+    let whole = (before > 0).then(|| (before - MISLED_WINDOW, MISLED_WINDOW));
+    let new = asked - before;
+    let begun = (new >= MEMORY_HARMS.fewest).then(|| (before, 1 << new.ilog2()));
+    whole.into_iter().chain(begun)
 }
 
 /// Whether a memory has misled more of these runs than the judge would say by its errors, which it makes with this
@@ -120,7 +136,7 @@ pub const SOURCE_FEWEST: u32 = 4;
 /// at less. A step begins a new window too, so that enough is saved by the new threshold to be compared.
 pub const SOURCE_DAYS: u32 = 56;
 
-/// With fewer runs with what was learned, or fewer in which some of it was left out by itself, the owner is shown no
+/// With fewer different runs with what was learned, or fewer in which some of it was left out by itself, the owner is shown no
 /// comparison: of so many, a share is known to about 20 points.
 pub const LEFT_OUT_FEWEST: u32 = 30;
 

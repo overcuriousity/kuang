@@ -202,24 +202,74 @@ async fn whether_a_memory_misleads_is_looked_at_once_the_runs_have_doubled() {
     assert_eq!(state(&f, memory).await, MemoryState::Deleted);
 }
 
-/// None of some ten examples wrong does not mean that it never is.
+/// What it was told apart by are few examples, and how often it says so of the others.
 #[tokio::test]
-async fn a_judge_that_was_right_about_all_examples_can_err_all_the_same() {
-    let f = engine_with(|_| {}).await;
-    let sql = "INSERT INTO judge_rates (judge, question, wording, good_accepted, good, bad_caught, bad, updated_at)
-               VALUES ('m', 'misled', 'v', 10, 10, 10, 10, '2026-01-01T00:00:00Z')";
-    sqlx::query(sql).execute(&f.store.pool).await.unwrap();
-    let memory = put(&f, "The user has a boat.", Source::Owner).await;
-    for number in 0..32 {
-        let run = uses(&f, memory, Verdict::Met, false, number % 8 == 0).await;
-        sqlx::query("UPDATE effects SET judge = 'm w, m v' WHERE run_id = ?")
-            .bind(run)
+async fn how_often_a_judge_errs_is_known_from_the_examples_and_from_all_other_memories() {
+    for (others_misled, expected) in [(false, MemoryState::Deleted), (true, MemoryState::Active)] {
+        let f = engine_with(|_| {}).await;
+        for number in 0..8 {
+            let sql = "INSERT INTO observations (judge, question, wording, example, said, truth, created_at)
+                       VALUES ('m', 'misled', 'v', ?, 0, 0, '2026-01-01T00:00:00Z')";
+            sqlx::query(sql).bind(number.to_string()).execute(&f.store.pool).await.unwrap();
+        }
+        let memory = put(&f, "The user has a boat.", Source::Owner).await;
+        let other = put(&f, "The user has a dog.", Source::Owner).await;
+        let one = async |memory: i64, misled: bool| {
+            let run = uses(&f, memory, Verdict::Met, false, misled).await;
+            let sql = "UPDATE effects SET judge = 'm w, m v' WHERE run_id = ?";
+            sqlx::query(sql).bind(run).execute(&f.store.pool).await.unwrap();
+        };
+        // By the eight examples alone, up to one in four can be an error.
+        for number in 0..32 {
+            one(memory, number % 4 == 0).await;
+        }
+        weigh(&f).await;
+        assert_eq!(state(&f, memory).await, MemoryState::Active);
+        for number in 0..64 {
+            one(other, others_misled && number % 4 == 0).await;
+        }
+        rate(&f, 1, VerdictSource::Owner, Verdict::Met).await;
+        sqlx::query("INSERT OR IGNORE INTO to_weigh (loop, item) VALUES ('memories', ?)")
+            .bind(memory)
             .execute(&f.store.pool)
             .await
             .unwrap();
         weigh(&f).await;
-        assert_eq!(state(&f, memory).await, MemoryState::Active, "{number}");
+        assert_eq!(state(&f, memory).await, expected, "{others_misled}");
     }
+}
+
+/// A fact that was true for a long time and no longer is.
+#[tokio::test]
+async fn what_a_memory_did_long_ago_does_not_hide_that_it_misleads_now() {
+    let f = engine_with(|_| {}).await;
+    let memory = put(&f, "The user lives in Bristol.", Source::Owner).await;
+    for _ in 0..256 {
+        uses(&f, memory, Verdict::Met, true, false).await;
+    }
+    weigh(&f).await;
+    for number in 1..=16 {
+        assert_eq!(state(&f, memory).await, MemoryState::Active, "{number}");
+        uses(&f, memory, Verdict::NotMet, true, number % 8 != 0).await;
+        // The looks at 4 and 8 are left out, as when the server is off.
+        if number == 16 {
+            weigh(&f).await;
+        }
+    }
+    assert_eq!(state(&f, memory).await, MemoryState::Deleted);
+    assert_eq!(acts(&f).await[0].3["good"], 0.0);
+}
+
+/// The next run can be weighed together with the last one of a window.
+#[tokio::test]
+async fn the_last_look_at_a_window_is_not_missed() {
+    let f = engine_with(|_| {}).await;
+    let memory = put(&f, "The user has a boat.", Source::Owner).await;
+    for number in 0..130 {
+        uses(&f, memory, Verdict::Met, false, (64..128).contains(&number)).await;
+    }
+    weigh(&f).await;
+    assert_eq!(state(&f, memory).await, MemoryState::Deleted);
 }
 
 /// Nothing new is said of the memory itself then.
@@ -605,8 +655,10 @@ async fn saved_after_outside(yes: f64, threshold: Option<f64>) -> Vec<String> {
 async fn no_round_reads_all_runs() {
     let queries = [
         ("the next one", "SELECT item FROM to_weigh", "to_weigh USING PRIMARY KEY (loop=?)"),
-        ("its uses", "WITH used AS", "SEARCH e USING PRIMARY KEY (kind=? AND item=? AND run_id>?)"),
+        ("its uses", "WITH used AS", "SEARCH e USING PRIMARY KEY (kind=? AND item=? AND run_id>? AND run_id<?)"),
+        ("all others", "INDEXED BY effects_misled", "SEARCH e USING INDEX effects_misled (judge_2=?)"),
+        ("the examples", "o.question = 'misled'", "observations_example (judge=? AND question=? AND wording=?"),
         ("who was retired", "h.by = 'regulator' AND h.what = 'deleted'", "SEARCH c USING"),
     ];
-    support::assert_plans(&queries, &["SCAN w VIRTUAL TABLE", "USE TEMP B-TREE FOR GROUP BY"]).await;
+    support::assert_plans(&queries, &["SCAN w VIRTUAL TABLE", "SCAN (subquery-", "USE TEMP B-TREE FOR GROUP BY"]).await;
 }

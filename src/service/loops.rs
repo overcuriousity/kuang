@@ -19,7 +19,7 @@ use crate::evolution::rules::{
 use crate::evolution::told::{question_in_words, short, told};
 use crate::store::Question;
 use crate::store::changes::{Area, Source};
-use crate::store::overview::{Learned, Loop, Went};
+use crate::store::overview::{Compared, Learned, Loop, Went};
 use crate::store::sources::Weighed;
 
 /// For so long back the loops are measured.
@@ -60,12 +60,17 @@ pub struct LoopView {
 
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct LeftOutView {
-    /// `memories` or `skills`. Each of them is counted once for each run that it could be left out of.
+    /// `memories` or `skills`. A run is counted once for each of them that it could be left out of.
     pub name: &'static str,
+    /// How often one was in a prompt.
     pub with: u32,
     pub with_well: u32,
+    /// How many different runs that were.
+    pub with_runs: u32,
+    /// How often one was left out.
     pub without: u32,
     pub without_well: u32,
+    pub without_runs: u32,
     /// By how much the share of what went well is higher with it, from -1 to 1. Nothing as long as there are too few.
     pub difference: Option<f64>,
     /// All of it in words.
@@ -168,20 +173,22 @@ impl CasesView {
 }
 
 impl LeftOutView {
-    fn of(kind: Learned, with: Went, without: Went) -> Self {
+    fn of(kind: Learned, [with, without]: [Compared; 2]) -> Self {
         let (name, title, one) = match kind {
-            Learned::Memories => ("memories", "Memories", "a memory"),
-            Learned::Skills => ("skills", "Skills", "a skill"),
+            Learned::Memories => ("memories", "Memories", "memory"),
+            Learned::Skills => ("skills", "Skills", "skill"),
         };
-        let is_enough = with.all.min(without.all) >= LEFT_OUT_FEWEST;
+        // Ten memories in the prompt of one run say little more than one.
+        let is_enough = with.runs.min(without.runs) >= LEFT_OUT_FEWEST;
         let share = |of: Went| f64::from(of.well) / f64::from(of.all);
-        let difference = is_enough.then(|| share(with) - share(without));
+        let difference = is_enough.then(|| share(with.went) - share(without.went));
         let told = match difference {
-            _ if with.all + without.all == 0 => format!("{title}: none could be left out in the last {DAYS} days."),
+            _ if with.runs + without.runs == 0 => format!("{title}: none could be left out in the last {DAYS} days."),
             None => format!(
-                "{title}: too few to say, {} runs with {one} and {} in which it was left out, of at least \
+                "{title}: too few to say, {} with a {one} and {} without one that was left out, of at least \
                  {LEFT_OUT_FEWEST} each.",
-                with.all, without.all
+                counted(with.runs, "run"),
+                counted(without.runs, "run")
             ),
             Some(difference) => {
                 let points = (difference * 100.0).round();
@@ -191,17 +198,22 @@ impl LeftOutView {
                     points => format!("{:.0} points worse with it", -points),
                 };
                 format!(
-                    "{title}: {} of {} runs with {one} went well, {} of {} in which it was left out: {better}.",
-                    with.well, with.all, without.well, without.all
+                    "{title}: {} of {} times that a {one} was in the prompt it went well, and {} of {} times that it was \
+                     left out: {better}. These are {} and {} runs, each counted once for each {one}.",
+                    with.went.well, with.went.all, without.went.well, without.went.all, with.runs, without.runs
                 )
             }
         };
+        let (with_runs, without_runs) = (with.runs, without.runs);
+        let (with, without) = (with.went, without.went);
         Self {
             name,
             with: with.all,
             with_well: with.well,
+            with_runs,
             without: without.all,
             without_well: without.well,
+            without_runs,
             difference,
             told,
         }
@@ -300,8 +312,7 @@ impl Service {
         );
         let mut left_out = Vec::new();
         for kind in [Learned::Memories, Learned::Skills] {
-            let (with, without) = store.went_without(kind, since).await?;
-            left_out.push(LeftOutView::of(kind, with, without));
+            left_out.push(LeftOutView::of(kind, store.went_without(kind, since).await?));
         }
         let night = store.last_night().await?;
         let (count, sealed) = store.case_counts().await?;

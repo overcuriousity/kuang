@@ -68,6 +68,21 @@ pub fn at_least(hits: u32, tries: u32, probability: f64) -> f64 {
     }
 }
 
+/// Up to which share the true one can lie with this certainty, if so many of the tries were hits. The whole if nothing is
+/// known.
+pub fn at_most(hits: u32, tries: u32, certainty: f64) -> f64 {
+    if hits >= tries {
+        return 1.0;
+    }
+    // At this share so few hits are just as unlikely as the certainty leaves room for.
+    let (mut low, mut high) = (0.0, 1.0);
+    for _ in 0..30 {
+        let share = f64::midpoint(low, high);
+        if at_least(hits + 1, tries, share) < certainty { low = share } else { high = share }
+    }
+    high
+}
+
 /// P(`b` is better than `a`), by the normal approximation of both Beta distributions.
 pub fn better(a: Counts, b: Counts) -> f64 {
     let (mean_a, variance_a) = moments(a);
@@ -196,6 +211,16 @@ mod tests {
         assert!((at_least(4, 4, 0.2) - 0.0016).abs() < 1e-12);
         assert!((at_least(1, 10, 0.1) - (1.0 - 0.9_f64.powi(10))).abs() < 1e-12);
         assert!((at_least(2, 3, 0.5) - 0.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn without_any_hit_the_share_can_still_be_high() {
+        assert_eq!((at_most(0, 0, 0.9), at_most(3, 3, 0.9)), (1.0, 1.0));
+        for tries in [1, 8, 1_000] {
+            let share = at_most(0, tries, 0.9);
+            assert!((share - (1.0 - 0.1_f64.powf(1.0 / f64::from(tries)))).abs() < 1e-8, "{tries}: {share}");
+        }
+        assert!(at_most(1, 8, 0.9) > at_most(0, 8, 0.9));
     }
 
     #[test]
