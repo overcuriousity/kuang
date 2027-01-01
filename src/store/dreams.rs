@@ -39,12 +39,14 @@ pub enum ForecastState {
 const LONGEST: i64 = 500;
 
 /// The request of a dream.
-#[derive(Clone, Copy)]
-pub(crate) struct DreamOf<'a> {
+#[derive(Debug, Clone, Copy)]
+pub struct DreamOf<'a> {
     pub night: &'a str,
     pub recipe: i64,
     /// The memories that the model was given.
     pub material: &'a [i64],
+    /// Something in that was from outside when the model was asked.
+    pub outside: bool,
 }
 
 /// A memory that a dream can be made from.
@@ -53,8 +55,6 @@ pub(crate) struct Dreamable {
     pub(crate) id: i64,
     pub(crate) content: String,
     pub(crate) is_dream: bool,
-    /// It is from outside, and nothing has cleared it.
-    pub(crate) is_marked: bool,
 }
 
 /// Saved as JSON in the log, so a change of its form needs a migration.
@@ -78,6 +78,8 @@ pub(crate) struct DreamNight {
     pub(crate) away: u32,
     /// Why there were fewer dreams than there could have been.
     pub(crate) why: Option<String>,
+    /// The recipes that had no material.
+    pub(crate) idle: Vec<i64>,
 }
 
 impl Store {
@@ -122,7 +124,7 @@ impl Store {
         .await?;
         let nights = sqlx::query!(
             r#"SELECT r.phase AS "phase!: PhaseName", MAX(d.night) AS "night!: String"
-               FROM recipes r JOIN dreams d ON d.recipe_id = r.id GROUP BY r.phase"#
+               FROM recipes r JOIN dreams d ON d.recipe_id = r.id WHERE NOT d.is_away GROUP BY r.phase"#
         );
         let mut last = BTreeMap::new();
         for row in nights.fetch_all(&mut *tx).await? {
@@ -173,7 +175,7 @@ impl Store {
     pub(crate) async fn dream_night(&self, night: &str) -> Result<DreamNight, Error> {
         let row = sqlx::query!(
             r#"SELECT drawn AS "drawn: Json<Vec<i64>>", place, asked AS "asked: bool", requests AS "requests: u32",
-                      away AS "away: u32", why
+                      away AS "away: u32", why, idle AS "idle: Json<Vec<i64>>"
                FROM dream_nights WHERE night = ?"#,
             night
         );
@@ -185,6 +187,7 @@ impl Store {
             requests: row.requests,
             away: row.away,
             why: row.why,
+            idle: row.idle.0,
         })
     }
 
@@ -204,7 +207,7 @@ impl Store {
     /// Has the night draw anew for the requests that are left, and try again if no model was there.
     pub(crate) async fn dream_again(&self, night: &str) -> Result<(), Error> {
         let sql = sqlx::query!(
-            "UPDATE dream_nights SET drawn = NULL, place = 0, asked = 0, away = 0, why = NULL WHERE night = ?",
+            "UPDATE dream_nights SET drawn = NULL, place = 0, asked = 0, away = 0, why = NULL, idle = '[]' WHERE night = ?",
             night
         );
         sql.execute(&self.pool).await?;
@@ -218,18 +221,37 @@ impl Store {
         Ok(())
     }
 
-    /// Goes on with the next recipe without a request. The same reason is kept once.
-    pub(crate) async fn pass_dream(&self, night: &str, why: Option<&str>) -> Result<(), Error> {
+    /// Goes on with the next recipe without a request.
+    pub(crate) async fn pass_dream(&self, night: &str) -> Result<(), Error> {
+        let sql = sqlx::query!("UPDATE dream_nights SET place = place + 1, asked = 0 WHERE night = ?", night);
+        sql.execute(&self.pool).await?;
+        Ok(())
+    }
+
+    /// Notes that there is no material for this recipe, and has the night draw anew without it, so that its requests go to
+    /// the others.
+    pub(crate) async fn leave_idle(&self, night: &str, recipe: i64) -> Result<(), Error> {
         sqlx::query!(
-            "UPDATE dream_nights SET place = place + 1, asked = 0,
-                    why = CASE WHEN ?1 IS NULL OR instr(COALESCE(why, ''), ?1) THEN why ELSE COALESCE(why || ' ', '') || ?1 END
-             WHERE night = ?2",
-            why,
+            "UPDATE dream_nights SET drawn = NULL, place = 0, asked = 0, idle = json_insert(idle, '$[#]', ?)
+             WHERE night = ?",
+            recipe,
             night
         )
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    /// Adds a reason why there were fewer dreams, each once, and gives all of them.
+    pub(crate) async fn explain_night(&self, night: &str, why: &str) -> Result<Option<String>, Error> {
+        let all = sqlx::query_scalar!(
+            "UPDATE dream_nights
+             SET why = CASE WHEN instr(COALESCE(why, ''), ?1) THEN why ELSE COALESCE(why || ' ', '') || ?1 END
+             WHERE night = ?2 RETURNING why",
+            why,
+            night
+        );
+        Ok(all.fetch_optional(&self.pool).await?.flatten())
     }
 
     /// No model was there, which was found out before the request. Gives how often in a row that was so.
@@ -244,22 +266,27 @@ impl Store {
     /// What a dream can be made from. Dreams are only among them if they were of use, or guesses would be made of guesses.
     pub(crate) async fn dreamable(&self) -> Result<Vec<Dreamable>, Error> {
         let rows = sqlx::query!(
-            r#"SELECT id AS "id!", content, outside AS "outside: bool", source = 'dream' AS "is_dream!: bool" FROM memories m
+            r#"SELECT id AS "id!", content, source = 'dream' AS "is_dream!: bool" FROM memories m
                WHERE state = 'active' AND LENGTH(content) <= ?
                  AND (source <> 'dream' OR EXISTS (SELECT 1 FROM dreamt WHERE kind = 'memory' AND item = m.id AND useful = 1))
                ORDER BY id"#,
             LONGEST
         );
         let rows = rows.fetch_all(&self.pool).await?;
-        let outside: Vec<i64> = rows.iter().filter(|row| row.outside).map(|row| row.id).collect();
-        let marked: HashSet<i64> = self.uncleared_among(&outside).await?.into_iter().map(|(id, _)| id).collect();
-        let of = rows.into_iter().map(|row| Dreamable {
-            id: row.id,
-            content: row.content,
-            is_dream: row.is_dream,
-            is_marked: marked.contains(&row.id),
-        });
+        let of = rows.into_iter().map(|row| Dreamable { id: row.id, content: row.content, is_dream: row.is_dream });
         Ok(of.collect())
+    }
+
+    /// Those of these memories that are dreams and have not proved useful.
+    pub(crate) async fn unproved_dreams(&self, memories: &[i64]) -> Result<HashSet<i64>, Error> {
+        let memories = Json(memories);
+        let dreams = sqlx::query_scalar!(
+            r#"SELECT m.id AS "id!" FROM json_each(?) j CROSS JOIN memories m ON m.id = j.value
+               WHERE m.source = 'dream'
+                 AND NOT EXISTS (SELECT 1 FROM dreamt WHERE kind = 'memory' AND item = m.id AND useful = 1)"#,
+            memories
+        );
+        Ok(dreams.fetch_all(&self.pool).await?.into_iter().collect())
     }
 
     /// How many dreams this recipe has had in this night.
@@ -271,12 +298,25 @@ impl Store {
     /// What this phase has dreamt about in the nights after this one, whether anything came of it or not.
     pub(crate) async fn dreamt_from_since(&self, phase: PhaseName, night: &str) -> Result<HashSet<i64>, Error> {
         let memories = sqlx::query_scalar!(
-            r#"SELECT DISTINCT f.memory_id AS "memory!" FROM dreams d JOIN recipes r ON r.id = d.recipe_id
-               JOIN dreamt_from f ON f.dream_id = d.id WHERE d.night > ? AND r.phase = ?"#,
+            r#"SELECT DISTINCT f.memory_id AS "memory!" FROM recipes r CROSS JOIN dreams d ON d.recipe_id = r.id
+               CROSS JOIN dreamt_from f ON f.dream_id = d.id WHERE d.night > ? AND r.phase = ?"#,
             night,
             phase
         );
         Ok(memories.fetch_all(&self.pool).await?.into_iter().collect())
+    }
+
+    /// Each two that this phase has looked at together in the nights after this one, the lower number first.
+    pub(crate) async fn together_since(&self, phase: PhaseName, night: &str) -> Result<HashSet<(i64, i64)>, Error> {
+        let pairs = sqlx::query!(
+            r#"SELECT DISTINCT f.memory_id AS "one!", o.memory_id AS "other!"
+               FROM recipes r CROSS JOIN dreams d ON d.recipe_id = r.id CROSS JOIN dreamt_from f ON f.dream_id = d.id
+               CROSS JOIN dreamt_from o ON o.dream_id = d.id AND o.memory_id > f.memory_id
+               WHERE d.night > ? AND r.phase = ?"#,
+            night,
+            phase
+        );
+        Ok(pairs.fetch_all(&self.pool).await?.into_iter().map(|row| (row.one, row.other)).collect())
     }
 
     /// What all memories say, whatever their state is: one that the owner has deleted is not to be dreamt again either.
@@ -294,21 +334,22 @@ impl Store {
         is_away: bool,
         now: OffsetDateTime,
     ) -> Result<u32, Error> {
-        let DreamOf { night, recipe, material } = of;
+        let DreamOf { night, recipe, material, .. } = of;
         let now = now.to_offset(UtcOffset::UTC);
         let mut tx = self.write().await?;
         let dream = sqlx::query!(
-            "INSERT INTO dreams (recipe_id, night, status, backend, created_at) VALUES (?, ?, 'failed', ?, ?)",
+            "INSERT INTO dreams (recipe_id, night, status, backend, is_away, created_at) VALUES (?, ?, 'failed', ?, ?, ?)",
             recipe,
             night,
             backend,
+            is_away,
             now
         )
         .execute(&mut *tx)
         .await?
         .last_insert_rowid();
         if !is_away {
-            note_sources(&mut tx, dream, material).await?;
+            note_seen(&mut tx, dream, material, false).await?;
         }
         let away = sqlx::query_scalar!(
             r#"UPDATE dream_nights SET asked = 0, place = place + NOT ?1, away = CASE WHEN ?1 THEN away + 1 ELSE 0 END
@@ -322,9 +363,11 @@ impl Store {
     }
 
     /// Saves a dream with all that it has written, and gives how much that was. What is known already is left out, and so is
-    /// what was made from a memory that was taken out of use meanwhile. If nothing is left, all of the `material` is noted as
-    /// what it was made from, so that it is known what was looked at in vain.
-    pub(crate) async fn save_dream(
+    /// what was made from a memory that was taken out of use meanwhile. All of the `material` is noted, so that it can rest.
+    ///
+    /// If something in that may be what a page wants, the dream may be too, whatever its phase says, because the model has
+    /// read it.
+    pub async fn save_dream(
         &self,
         of: DreamOf<'_>,
         backend: &str,
@@ -332,7 +375,7 @@ impl Store {
         written: &[Written],
         now: OffsetDateTime,
     ) -> Result<u32, Error> {
-        let DreamOf { night, recipe, material } = of;
+        let DreamOf { night, recipe, material, outside: was_marked } = of;
         let (at, tokens) = (now.to_offset(UtcOffset::UTC), i64::from(usage.input) + i64::from(usage.output));
         let mut tx = self.write().await?;
         let dream = sqlx::query!(
@@ -346,12 +389,16 @@ impl Store {
         .execute(&mut *tx)
         .await?
         .last_insert_rowid();
+        let marked: Vec<i64> = shown::uncleared_among(&mut tx, material).await?.into_iter().map(|(id, _)| id).collect();
+        let is_marked = was_marked || !marked.is_empty();
         let mut saved = 0;
         for written in written {
             let (kind, item) = match written {
                 Written::Memory { text, from, outside } => {
-                    let Some(memory) = add_memory(&mut tx, text, from, *outside, now).await? else { continue };
-                    note_sources(&mut tx, dream, from).await?;
+                    let Some(memory) = add_memory(&mut tx, text, from, *outside || is_marked, now).await? else {
+                        continue;
+                    };
+                    note_seen(&mut tx, dream, from, true).await?;
                     ("memory", memory)
                 }
                 Written::Forecast(form) => ("forecast", add_forecast(&mut tx, form, now).await?),
@@ -363,9 +410,9 @@ impl Store {
         }
         if saved > 0 {
             sqlx::query!("UPDATE dreams SET status = 'done' WHERE id = ?", dream).execute(&mut *tx).await?;
-        } else {
-            note_sources(&mut tx, dream, material).await?;
+            note_seen(&mut tx, dream, &marked, true).await?;
         }
+        note_seen(&mut tx, dream, material, false).await?;
         sqlx::query!("UPDATE dream_nights SET place = place + 1, asked = 0, away = 0 WHERE night = ?", night)
             .execute(&mut *tx)
             .await?;
@@ -376,11 +423,13 @@ impl Store {
     }
 }
 
-async fn note_sources(db: &mut SqliteConnection, dream: i64, memories: &[i64]) -> Result<(), Error> {
+/// What was noted before stays as it is, so the sources come first.
+async fn note_seen(db: &mut SqliteConnection, dream: i64, memories: &[i64], is_source: bool) -> Result<(), Error> {
     let memories = Json(memories);
     sqlx::query!(
-        "INSERT OR IGNORE INTO dreamt_from (dream_id, memory_id) SELECT ?, value FROM json_each(?)",
+        "INSERT OR IGNORE INTO dreamt_from (dream_id, is_source, memory_id) SELECT ?, ?, value FROM json_each(?)",
         dream,
+        is_source,
         memories
     )
     .execute(db)

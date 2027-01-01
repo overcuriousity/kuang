@@ -21,6 +21,8 @@ pub(crate) const PART_OF_CONTEXT: u32 = 10;
 pub(crate) const PART_FOR_SKILLS: u32 = 20;
 /// How many are tried beyond those that are shown, in the place of some that are too long.
 const FURTHER: u32 = 100;
+/// How many dreams a prompt has at most, without those that have proved useful. They are guesses, and could fill it.
+const MOST_GUESSES: usize = 3;
 
 impl Engine {
     /// They are the owner's, and a worker is told what it needs. One that reads pages is better off without the rest.
@@ -106,13 +108,19 @@ impl Engine {
             ranked = by_usefulness(ranked, &counts);
         }
 
+        let guesses = store.unproved_dreams(&ranked).await?;
         let mut choice = Choice::of_memories(memory.shown, self.room(scope, PART_OF_CONTEXT));
         for id in ranked {
             if choice.is_over() {
                 break;
             }
             if let Some(memory) = store.memory(id).await?.filter(|memory| memory.state == MemoryState::Active) {
-                choice.offer(memory);
+                let is_guess = guesses.contains(&id);
+                let has_room =
+                    choice.chosen.iter().filter(|memory| guesses.contains(&memory.id)).count() < MOST_GUESSES;
+                if !is_guess || has_room {
+                    choice.offer(memory);
+                }
             }
         }
         Ok(choice.chosen.iter().map(|memory| memory.id).collect())
@@ -158,7 +166,7 @@ impl Engine {
         Choice::of_skills(self.parts.skills.shown, self.room(scope, PART_FOR_SKILLS)).among(skills)
     }
 
-    /// All active ones if there are no more than are shown, the oldest first, so that a new one leaves the text before
+    /// All active ones, but only the newest guesses, if there are no more than are shown, the oldest first, so that a new one leaves the text before
     /// it as it was.
     async fn few_memories(&self) -> Result<Option<Vec<Memory>>, Error> {
         let most = self.parts.memory.shown;
@@ -166,8 +174,21 @@ impl Engine {
             return Ok(Some(Vec::new()));
         }
         let mut active = self.newest_memories(most.saturating_add(1)).await?;
+        if active.len() > most as usize {
+            return Ok(None);
+        }
+        let ids: Vec<i64> = active.iter().map(|memory| memory.id).collect();
+        let guesses = self.parts.store.unproved_dreams(&ids).await?;
+        let mut left = MOST_GUESSES;
+        active.retain(|memory| {
+            let fits = !guesses.contains(&memory.id) || left > 0;
+            if guesses.contains(&memory.id) {
+                left = left.saturating_sub(1);
+            }
+            fits
+        });
         active.reverse();
-        Ok(Some(active).filter(|active| active.len() <= most as usize))
+        Ok(Some(active))
     }
 
     /// All that can be read if there are no more than are listed.

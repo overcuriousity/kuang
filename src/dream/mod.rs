@@ -35,6 +35,8 @@ const TOO_LONG: &str = "What a dream is made from does not fit the model. Check 
 const NO_PHASES: &str = "Kuang did not dream, because memory is off.";
 const NO_REQUESTS: &str = "Kuang did not dream, because app.evolution.dream_requests is 0.";
 const NO_RECIPES: &str = "Kuang did not dream, because no recipe is in use.";
+/// For a run, or because the server was stopped.
+const GIVEN_UP: &str = "A dream was given up for something else, which cost the night a request.";
 const AWAY: &str = "Kuang stopped dreaming, because no model answered.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, sqlx::Type, Serialize, Deserialize)]
@@ -72,10 +74,9 @@ pub struct Material {
     pub memories: Vec<i64>,
     /// What they say, in the same order.
     pub texts: Vec<String>,
-    /// Something in it is marked as from outside.
+    /// Something in it is marked as from outside. Then all that is made of it has the mark, and also if this is not set but
+    /// one of the memories has it.
     pub outside: bool,
-    /// How many memories or forecasts are saved at most.
-    pub most: u32,
 }
 
 pub trait Phase: Send + Sync {
@@ -223,13 +224,23 @@ impl Dreams {
         }
         let left = requests.saturating_sub(so_far.requests);
         if left == 0 {
-            return Ok(Went::Over(None));
+            let why = match so_far {
+                _ if so_far.away > 0 => store.explain_night(night, AWAY).await?,
+                _ if so_far.asked => store.explain_night(night, GIVEN_UP).await?,
+                _ => so_far.why,
+            };
+            return Ok(Went::Over(why));
         }
         let Some(drawn) = so_far.drawn else {
             let names: Vec<PhaseName> = phases.iter().map(|registered| registered.phase.name()).collect();
-            let recipes = store.recipes(&names, left).await?;
+            let mut recipes = store.recipes(&names, left).await?;
+            recipes.known.retain(|known| !so_far.idle.contains(&known.recipe.id));
+            if recipes.known.is_empty() && !so_far.idle.is_empty() {
+                return Ok(Went::Over(so_far.why));
+            }
             // What was asked before changes the draw, or a night that is done again would begin with the same ones.
-            let drawn = recipes.draw(date, &mut Random::seeded(&format!("{night} {}", so_far.requests)));
+            let seed = format!("{night} {} {}", so_far.requests, so_far.idle.len());
+            let drawn = recipes.draw(date, &mut Random::seeded(&seed));
             let drawn: Vec<i64> = drawn.iter().map(|recipe| recipe.id).collect();
             if drawn.is_empty() {
                 return over(NO_RECIPES);
@@ -244,7 +255,7 @@ impl Dreams {
             Some((recipe, registered))
         });
         let Some((recipe, registered)) = in_use else {
-            store.pass_dream(night, None).await?;
+            store.pass_dream(night).await?;
             return Ok(Went::Passed);
         };
         let material = match registered.phase.material(&recipe, date).await? {
@@ -252,7 +263,8 @@ impl Dreams {
             Err(why) => {
                 tracing::info!(night, recipe = recipe.id, why, "there is nothing to dream about");
                 let why = format!("No {}: {why}", recipe.phase.in_words());
-                store.pass_dream(night, Some(&why)).await?;
+                store.explain_night(night, &why).await?;
+                store.leave_idle(night, recipe.id).await?;
                 return Ok(Went::Passed);
             }
         };
@@ -274,8 +286,11 @@ impl Dreams {
         if was_asked && let Err(error) = asker.is_there().await {
             return unless_too_often(store.miss_dream(night).await?, error);
         }
+        if was_asked {
+            store.explain_night(night, GIVEN_UP).await?;
+        }
         store.begin_dream(night).await?;
-        let of = DreamOf { night, recipe: recipe.id, material: &material.memories };
+        let of = DreamOf { night, recipe: recipe.id, material: &material.memories, outside: material.outside };
         let asked = Question {
             system: &recipe.text(prompt),
             text: material.text.clone(),
@@ -294,7 +309,7 @@ impl Dreams {
             }
         };
         let written = object.map(|answer| phase.read(&answer, material)).unwrap_or_default();
-        let written = self.new_ones(written, prompt, material.most).await?;
+        let written = self.new_ones(written, prompt, recipe.settings.most).await?;
         let saved = store.save_dream(of, &backend, usage, &written, now).await?;
         tracing::info!(night, recipe = recipe.id, saved, "Kuang has dreamt");
         Ok(Went::Dreamt)

@@ -9,7 +9,7 @@ use sqlx::types::Json;
 use time::{OffsetDateTime, UtcOffset};
 use utoipa::ToSchema;
 
-use super::{Store, dreams, judges, memories, purged, skills, sources, tasks};
+use super::{Store, dreams, judges, lineage, memories, purged, skills, sources, tasks};
 use crate::error::Error;
 
 /// Who made something, and who changed it.
@@ -504,6 +504,11 @@ pub(super) async fn undo(
     if let Some(later) = later {
         return Ok(Undone::Later(later));
     }
+    let what = sqlx::query_scalar!(r#"SELECT what AS "what: What" FROM changes WHERE id = ?"#, change);
+    // Whoever undoes that a dream was taken back wants that one again.
+    if what.fetch_one(&mut *db).await? == What::Merged {
+        leave_out_lost_dreams(db, &mut back).await?;
+    }
     let mut due = Vec::new();
     for changed in back.iter().filter(|changed| changed.kind == Kind::Task) {
         due.extend(tasks::due_again(db, changed, now, timezone).await?);
@@ -514,6 +519,26 @@ pub(super) async fn undo(
         tasks::set_due(db, task, next).await?;
     }
     Ok(Undone::Done(undone))
+}
+
+/// A dream goes with what it was made from. If that was taken back while the dream was merged into another one, undoing the
+/// merge would bring it back alone.
+async fn leave_out_lost_dreams(db: &mut SqliteConnection, back: &mut [Changed]) -> Result<(), Error> {
+    let mut active = Vec::new();
+    for changed in back.iter().filter(|changed| changed.kind == Kind::Memory) {
+        let was_active = changed.before.as_ref().map(memories::is_active).transpose()?.unwrap_or(false);
+        if !was_active && memories::is_active(&changed.after)? {
+            active.push(changed.item);
+        }
+    }
+    if active.is_empty() {
+        return Ok(());
+    }
+    let lost = lineage::lost_their_source(db, &active, &active).await?;
+    for changed in back.iter_mut().filter(|changed| changed.kind == Kind::Memory && lost.contains(&changed.item)) {
+        changed.after = memories::taken_back(&changed.after)?;
+    }
+    Ok(())
 }
 
 /// Whether a row is still as the change has left it. One that was left waiting is, if it was rejected since: nothing

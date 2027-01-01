@@ -20,7 +20,7 @@ use kuang::memory::merge::{MergeParts, Merges};
 use kuang::memory::pairs::{PairParts, Pairs};
 use kuang::store::changes::{Source, Undone, What};
 use kuang::store::index::Indexed;
-use kuang::store::memories::{Added, MemoryState, NewMemory};
+use kuang::store::memories::{Added, MemoryState, NewMemory, Relation};
 use kuang::tools::redact::Redactor;
 use serde_json::{Value, json};
 use support::model_server::{ModelServer, Reply};
@@ -282,6 +282,19 @@ async fn a_dream_is_compared_with_all_that_is_near_but_what_it_was_made_from() {
         ];
         assert_eq!(asked, pairs(&all), "{by_meaning}");
     }
+}
+
+#[tokio::test]
+async fn a_dream_of_a_merge_is_not_compared_with_its_parts_once_that_is_undone() {
+    let b = bench(false).await;
+    let (one, other) = (b.add("Ada mends clocks", 0.0).await, b.add("Ada mends clocks often", 0.0).await);
+    let both = Relation::BothNeeded("Ada often mends clocks at home".into());
+    assert!(b.t.store.merge(one, other, &both, None, &[], NOW).await.unwrap());
+    let merge = b.t.store.changes(1, None).await.unwrap()[0].id;
+    support::dream(&b.t, "Ada mends clocks gladly", &[other + 1], NOW).await;
+    b.t.store.undo(merge, NOW).await.unwrap();
+    b.night(NOW).await;
+    assert_eq!(b.asked(), pairs(&[]));
 }
 
 #[tokio::test]

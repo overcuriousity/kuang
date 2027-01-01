@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE dream_nights\n             SET why = CASE WHEN instr(COALESCE(why, ''), ?1) THEN why ELSE COALESCE(why || ' ', '') || ?1 END\n             WHERE night = ?2 RETURNING why",
+  "describe": {
+    "columns": [
+      {
+        "name": "why",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "dream_nights",
+            "name": "why"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "9959341835b1a1210d94f80c123ce2c908719ace2a474ad61778a17e844dbb06"
+}

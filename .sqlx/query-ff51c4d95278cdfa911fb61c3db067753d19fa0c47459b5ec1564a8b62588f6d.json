@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE dream_nights SET drawn = NULL, place = 0, asked = 0, idle = json_insert(idle, '$[#]', ?)\n             WHERE night = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "ff51c4d95278cdfa911fb61c3db067753d19fa0c47459b5ec1564a8b62588f6d"
+}

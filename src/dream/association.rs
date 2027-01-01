@@ -5,12 +5,13 @@ use std::collections::{BTreeSet, HashSet};
 use jiff::civil::Date;
 use serde_json::{Value, json};
 
-use super::material::{Remembered, is_new_beside};
+use super::material::{Remembered, is_new_beside, rested};
 use super::recipes::Recipe;
 use super::{Material, Phase, PhaseName, Written};
 use crate::error::Error;
 
-const NONE_APART: &str = "No two memories lie as far from each other as the recipe wants.";
+const NONE_APART: &str = "No two memories lie as far from each other as the recipe wants that were not looked at together in \
+                          the last 14 nights.";
 
 pub struct Association(Remembered);
 
@@ -28,12 +29,13 @@ impl Phase for Association {
     async fn material(&self, recipe: &Recipe, night: Date) -> Result<Result<Material, String>, Error> {
         let settings = recipe.settings;
         let pairs = settings.seeds as usize / 2;
-        let drawn = self.0.draw(recipe, night, HashSet::new(), move |drawn| {
-            let found = drawn.pairs(pairs, settings.low, settings.high);
+        let resting = self.0.store.together_since(self.name(), &rested(night)?).await?;
+        let drawn = self.0.draw(recipe, night, HashSet::new(), NONE_APART, move |drawn| {
+            let found = drawn.pairs(pairs, settings.low, settings.high, &resting);
             let end = format!("Write at most {} sentences. Answer with JSON only.", settings.most);
-            (!found.is_empty()).then(|| drawn.material(&found, &end, schema(), settings.most))
+            (!found.is_empty()).then(|| drawn.material(&found, &end, schema()))
         });
-        Ok(drawn.await?.and_then(|material| material.ok_or_else(|| NONE_APART.to_owned())))
+        drawn.await
     }
 
     fn read(&self, answer: &Value, material: &Material) -> Vec<Written> {

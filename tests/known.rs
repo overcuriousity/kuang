@@ -166,6 +166,29 @@ async fn a_dream_is_told_as_a_guess_in_the_prompt_and_by_recall() {
     assert!(found.contains(guess), "{found}");
 }
 
+/// Or guesses would take the places of what is known.
+#[tokio::test]
+async fn a_prompt_has_three_dreams_at_most_without_those_that_have_proved_useful() {
+    // All fit, and not all do.
+    for shown in [40, 7] {
+        let f = engine_with(|s| s.memory.shown = shown).await;
+        put(&f, "The user has a boat.", false).await;
+        for water in ["lakes", "rivers", "ponds", "seas", "springs", "falls"] {
+            let text = format!("The user likes boats on {water}.");
+            support::dream(&f.store, &text, &[], OffsetDateTime::now_utc()).await;
+        }
+        for pet in ["dog", "cat"] {
+            put(&f, &format!("The user has a {pet} on the boat."), false).await;
+        }
+        let guesses = |f: &Fixture| about_user(f).unwrap().matches("Your own guess").count();
+        asks(&f, "Which boats on lakes, rivers, ponds, seas, springs and falls do I like?").await;
+        assert_eq!(guesses(&f), 3, "{shown}");
+        sqlx::query("UPDATE dreamt SET useful = item < 5").execute(&f.store.pool).await.unwrap();
+        asks(&f, "Which boats on lakes, rivers, ponds, seas, springs and falls do I like?").await;
+        assert!(guesses(&f) > 3, "{shown}");
+    }
+}
+
 #[tokio::test]
 async fn with_the_only_memory_left_out_the_prompt_still_says_that_something_is_known() {
     let mut f = leaving_out().await;

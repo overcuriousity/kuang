@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT id AS \"id!\", content, outside AS \"outside: bool\", source = 'dream' AS \"is_dream!: bool\" FROM memories m\n               WHERE state = 'active' AND LENGTH(content) <= ?\n                 AND (source <> 'dream' OR EXISTS (SELECT 1 FROM dreamt WHERE kind = 'memory' AND item = m.id AND useful = 1))\n               ORDER BY id",
+  "query": "SELECT id AS \"id!\", content, source = 'dream' AS \"is_dream!: bool\" FROM memories m\n               WHERE state = 'active' AND LENGTH(content) <= ?\n                 AND (source <> 'dream' OR EXISTS (SELECT 1 FROM dreamt WHERE kind = 'memory' AND item = m.id AND useful = 1))\n               ORDER BY id",
   "describe": {
     "columns": [
       {
@@ -26,19 +26,8 @@
         }
       },
       {
-        "name": "outside: bool",
-        "ordinal": 2,
-        "type_info": "Integer",
-        "origin": {
-          "Table": {
-            "table": "memories",
-            "name": "outside"
-          }
-        }
-      },
-      {
         "name": "is_dream!: bool",
-        "ordinal": 3,
+        "ordinal": 2,
         "type_info": "Integer",
         "origin": "Expression"
       }
@@ -49,9 +38,8 @@
     "nullable": [
       false,
       false,
-      false,
       false
     ]
   },
-  "hash": "304c4dcd8386672237fcc05ed8d1ff1147fed1be834d803ede6cfacfa090689d"
+  "hash": "fc15c5fed8b822b3053c8b537aeb4d17c322a7b92c27062029ff81efe28ae9a2"
 }

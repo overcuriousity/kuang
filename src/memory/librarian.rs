@@ -325,7 +325,7 @@ pub(crate) fn jobs(parts: &ServiceParts) -> Vec<Box<dyn AnyJob>> {
                     store: store.clone(),
                     backends: parts.remembering.clone(),
                     redactor: parts.redactor.clone(),
-                    phases: if settings.memory.enabled { phases(parts) } else { Vec::new() },
+                    phases: phases(parts, settings.memory.enabled),
                     requests: settings.evolution.dream_requests,
                 })
             }),
@@ -335,7 +335,11 @@ pub(crate) fn jobs(parts: &ServiceParts) -> Vec<Box<dyn AnyJob>> {
 }
 
 /// The ways in which Kuang dreams. A new one is added here.
-fn phases(ServiceParts { store, embedder, prompts, .. }: &ServiceParts) -> Vec<Registered> {
+fn phases(ServiceParts { store, embedder, prompts, .. }: &ServiceParts, has_memory: bool) -> Vec<Registered> {
+    // Each of these makes memories of memories.
+    if !has_memory {
+        return Vec::new();
+    }
     let remembered = Remembered { store: store.clone(), embedder: embedder.clone(), seed: String::new() };
     vec![
         Registered::new(Association::new(remembered.clone()), prompts.dream_association.clone()),

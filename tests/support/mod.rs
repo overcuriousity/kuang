@@ -22,12 +22,14 @@ use axum::extract::connect_info::MockConnectInfo;
 use axum::http::{Request, Response, StatusCode, header};
 use kuang::checks::Decider;
 use kuang::config::{BackendConfig, Checks, LeaveOut, Provider, Settings};
+use kuang::dream::Written;
 use kuang::llm::{DecisionClient, Pool};
 use kuang::memory::librarian::{Job, LeftWaiting};
 use kuang::state::AppState;
 use kuang::store::Store;
-use kuang::store::memories::{Added as Saved, NewMemory, Source};
-use kuang::store::{Added, NewFile, NewMessage, NewTask, Role, StepKind, StepStatus, TaskMode, ToolCall};
+use kuang::store::{
+    Added, DreamOf, NewFile, NewMessage, NewTask, Role, StepKind, StepStatus, TaskMode, ToolCall, Usage,
+};
 use kuang::tools::redact::Redactor;
 use oc_kit::config::OcConfig;
 use tower::ServiceExt;
@@ -88,25 +90,10 @@ pub async fn dream_in(
     now: time::OffsetDateTime,
 ) -> i64 {
     store.add_first_recipes(now).await.unwrap();
-    let new = NewMemory {
-        content: text.to_owned(),
-        source: Source::Dream,
-        stated: false,
-        outside: false,
-        quote: None,
-        asked: None,
-    };
-    let Saved::New(memory) = store.add_memory(new, now).await.unwrap() else { panic!("{text}") };
-    let sql = "INSERT INTO dreams (recipe_id, night, status, created_at) VALUES (1, ?1, 'done', ?2)";
-    let dream = sqlx::query(sql).bind(now.date().to_string()).bind(now).execute(pool).await.unwrap();
-    let dream = dream.last_insert_rowid();
-    let sql = "INSERT INTO dreamt (dream_id, kind, item) VALUES (?, 'memory', ?)";
-    sqlx::query(sql).bind(dream).bind(memory.id).execute(pool).await.unwrap();
-    for from in from {
-        let sql = "INSERT INTO dreamt_from (dream_id, memory_id) VALUES (?, ?)";
-        sqlx::query(sql).bind(dream).bind(from).execute(pool).await.unwrap();
-    }
-    memory.id
+    let written = Written::Memory { text: text.to_owned(), from: from.to_vec(), outside: false };
+    let of = DreamOf { night: &now.date().to_string(), recipe: 1, material: from, outside: false };
+    assert_eq!(store.save_dream(of, "test", Usage::default(), &[written], now).await.unwrap(), 1, "{text}");
+    sqlx::query_scalar("SELECT MAX(item) FROM dreamt WHERE kind = 'memory'").fetch_one(pool).await.unwrap()
 }
 
 /// Puts a memory back into the state that it had before the owner's approval in databases from before an update.

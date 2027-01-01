@@ -581,3 +581,47 @@ async fn a_page_that_was_read_before_it_was_led_to_is_known_by_both_addresses() 
     let known: Vec<String> = sqlx::query_scalar(sql).fetch_all(&f.store.pool).await.unwrap();
     assert_eq!(known, [site.url("/old"), site.url("/page")]);
 }
+
+/// It is read within the transaction, and nobody else can write then.
+#[tokio::test]
+async fn what_was_dreamt_of_a_memory_is_found_without_reading_all_memories_and_dreams() {
+    let queries = [("dreams of memories", "SELECT d.item FROM made", "PRIMARY KEY (memory_id=?)")];
+    support::assert_plans(&queries, &["SCAN made", "SCAN json_each", "USE TEMP B-TREE FOR ORDER BY"]).await;
+}
+
+#[tokio::test]
+async fn a_dream_whose_source_was_taken_back_does_not_come_back_out_of_a_merge() {
+    let (f, site, now) = (engine().await, site().await, support::pages::now());
+    saved_from(&f, &site.url("/page"), SAVED).await;
+    saved_from(&f, &site.url("/other"), "The shed is green.").await;
+    let store = &f.store.store;
+    let lost = support::dream(&f.store, "Likes gates.", &[1], now).await;
+    let other = support::dream(&f.store, "Likes sheds.", &[2], now).await;
+    let both = Relation::BothNeeded("Likes gates and sheds.".into());
+    assert!(store.merge(lost, other, &both, None, &[], now).await.unwrap());
+    let merge = store.changes(1, None).await.unwrap().remove(0).id;
+    f.service().undo_from(&f.user().await, &Origin::Page(site.url("/page"))).await.unwrap();
+    assert_eq!(state(&f, "Likes gates and sheds.").await, [MemoryState::Deleted]);
+    // The owner wants that one all the same.
+    let taken = store.changes(1, None).await.unwrap().remove(0).id;
+    store.undo(taken, now).await.unwrap();
+    assert_eq!(state(&f, "Likes gates and sheds.").await, [MemoryState::Active]);
+    store.undo(merge, now).await.unwrap();
+    let states = [state(&f, "Likes gates.").await, state(&f, "Likes sheds.").await];
+    assert_eq!(states, [vec![MemoryState::Deleted], vec![MemoryState::Active]]);
+}
+
+#[tokio::test]
+async fn what_was_dreamt_of_a_merge_goes_with_its_parts_also_once_that_is_undone() {
+    let (f, site, now) = (engine().await, site().await, support::pages::now());
+    saved_from(&f, &site.url("/page"), SAVED).await;
+    saved_from(&f, &site.url("/other"), "The shed is green.").await;
+    let store = &f.store.store;
+    let both = Relation::BothNeeded("The gate opens at nine and the shed is green.".into());
+    assert!(store.merge(1, 2, &both, None, &[], now).await.unwrap());
+    let merge = store.changes(1, None).await.unwrap().remove(0).id;
+    support::dream(&f.store, "Likes the garden.", &[3], now).await;
+    store.undo(merge, now).await.unwrap();
+    f.service().undo_from(&f.user().await, &Origin::Page(site.url("/page"))).await.unwrap();
+    assert_eq!(state(&f, "Likes the garden.").await, [MemoryState::Deleted]);
+}

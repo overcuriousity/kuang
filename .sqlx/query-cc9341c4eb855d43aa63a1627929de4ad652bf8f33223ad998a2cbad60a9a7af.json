@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "WITH RECURSIVE behind(dream, id) AS (\n             SELECT m.id, m.id FROM json_each(?1) j CROSS JOIN memories m ON m.id = j.value WHERE m.source = 'dream'\n             UNION SELECT b.dream, m.id FROM behind b CROSS JOIN memories m ON m.replaced_by = b.id\n             UNION SELECT b.dream, f.part FROM behind b CROSS JOIN merged_from f ON f.memory = b.id\n             UNION SELECT b.dream, f.memory_id FROM behind b CROSS JOIN dreamt d ON d.kind = 'memory' AND d.item = b.id\n             CROSS JOIN dreamt_from f ON f.dream_id = d.dream_id AND f.is_source)\n           SELECT DISTINCT b.dream AS \"dream!: i64\" FROM behind b\n           CROSS JOIN memories m ON m.id = b.id AND m.state = 'deleted' AND m.id <> b.dream\n           CROSS JOIN changes c ON c.id = (SELECT MAX(change_id) FROM changed WHERE kind = 'memory' AND item = m.id)\n           WHERE m.id NOT IN (SELECT value FROM json_each(?2)) AND (c.what = 'undone'\n             OR EXISTS (SELECT 1 FROM acts WHERE change_id = c.id AND loop = 'memories' AND measured ->> 'bad' IS NOT NULL))",
+  "describe": {
+    "columns": [
+      {
+        "name": "dream!: i64",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "behind",
+            "name": "dream"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "cc9341c4eb855d43aa63a1627929de4ad652bf8f33223ad998a2cbad60a9a7af"
+}

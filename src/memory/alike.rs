@@ -144,6 +144,38 @@ impl Aim {
     }
 }
 
+/// Leaves out the words that more than a part of `most` of these have: in any language, "the user" is in nearly all of what
+/// is known about the user, and says nothing about what two of them have in common.
+pub(crate) struct Frequent(HashMap<[u8; 4], Vec<Word>>);
+
+impl Frequent {
+    pub(crate) fn among(aims: &[Aim], most: f64) -> Self {
+        let mut counts: HashMap<&str, (&Word, usize)> = HashMap::new();
+        for word in aims.iter().flat_map(|aim| &aim.telling) {
+            counts.entry(&word.text).or_insert((word, 0)).1 += 1;
+        }
+        let mut by_key: HashMap<[u8; 4], Vec<(&Word, usize)>> = HashMap::new();
+        for (word, count) in counts.into_values() {
+            by_key.entry(word.key).or_default().push((word, count));
+        }
+        #[expect(clippy::cast_precision_loss, reason = "there are only thousands")]
+        let is_frequent = |count: usize| count as f64 > aims.len() as f64 * most;
+        let mut frequent: HashMap<[u8; 4], Vec<Word>> = HashMap::new();
+        for (key, words) in by_key {
+            let of_all_forms =
+                |word: &Word| words.iter().filter(|(of, _)| word.is_like(of)).map(|(_, count)| count).sum();
+            let found = words.iter().filter(|(word, _)| is_frequent(of_all_forms(word)));
+            frequent.entry(key).or_default().extend(found.map(|(word, _)| Word::new(word.text.clone())));
+        }
+        Self(frequent)
+    }
+
+    pub(crate) fn take_from(&self, aim: &mut Aim) {
+        aim.telling
+            .retain(|word| self.0.get(&word.key).is_none_or(|words| words.iter().all(|of| of.text != word.text)));
+    }
+}
+
 /// A run that was compared with all others that were there.
 struct Known {
     task: Option<i64>,

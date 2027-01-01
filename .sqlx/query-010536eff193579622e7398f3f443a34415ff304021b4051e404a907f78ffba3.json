@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT m.id AS \"id!\" FROM json_each(?) j CROSS JOIN memories m ON m.id = j.value\n               WHERE m.source = 'dream'\n                 AND NOT EXISTS (SELECT 1 FROM dreamt WHERE kind = 'memory' AND item = m.id AND useful = 1)",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "memories",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "010536eff193579622e7398f3f443a34415ff304021b4051e404a907f78ffba3"
+}

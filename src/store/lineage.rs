@@ -19,9 +19,11 @@ impl Store {
                    UNION SELECT n.id, w.dream FROM written w JOIN memories m ON m.id = w.memory
                    JOIN memories n ON n.id = m.replaced_by AND n.source = 'dream'),
                  source(memory, dream) AS (
-                   SELECT memory_id, dream_id FROM dreamt_from
-                   UNION SELECT m.replaced_by, s.dream FROM source s JOIN memories m ON m.id = s.memory
-                   WHERE m.replaced_by IS NOT NULL)
+                   SELECT memory_id, dream_id FROM dreamt_from WHERE is_source
+                   UNION SELECT m.replaced_by, s.dream FROM source s CROSS JOIN memories m ON m.id = s.memory
+                   WHERE m.replaced_by IS NOT NULL
+                   -- These are there again once the merge was undone.
+                   UNION SELECT f.part, s.dream FROM source s CROSS JOIN merged_from f ON f.memory = s.memory)
                SELECT DISTINCT MIN(w.memory, s.memory) AS "one!: i64", MAX(w.memory, s.memory) AS "other!: i64"
                FROM written w JOIN source s ON s.dream = w.dream
                JOIN memories a ON a.id = w.memory JOIN memories b ON b.id = s.memory
@@ -41,7 +43,7 @@ impl Store {
                  WHERE m.source = 'dream')
                SELECT DISTINCT w.memory AS "memory!: i64", s.id AS "source!: i64"
                FROM written w JOIN dreamt d ON d.kind = 'memory' AND d.item = w.part
-               JOIN dreamt_from f ON f.dream_id = d.dream_id JOIN memories s ON s.id = f.memory_id
+               JOIN dreamt_from f ON f.dream_id = d.dream_id AND f.is_source JOIN memories s ON s.id = f.memory_id
                WHERE s.purged_at IS NULL ORDER BY w.memory, s.id"#,
             memories
         );
@@ -53,10 +55,11 @@ impl Store {
         let rows = sqlx::query_scalar!(
             r#"WITH RECURSIVE behind(id) AS (
                  SELECT ?
-                 UNION SELECT m.id FROM behind b JOIN memories n ON n.id = b.id AND n.source IN ('dream','merge')
-                 JOIN memories m ON m.replaced_by = n.id
-                 UNION SELECT f.memory_id FROM behind b JOIN dreamt d ON d.kind = 'memory' AND d.item = b.id
-                 JOIN dreamt_from f ON f.dream_id = d.dream_id)
+                 UNION SELECT m.id FROM behind b CROSS JOIN memories n ON n.id = b.id AND n.source IN ('dream','merge')
+                 CROSS JOIN memories m ON m.replaced_by = n.id
+                 UNION SELECT f.part FROM behind b CROSS JOIN merged_from f ON f.memory = b.id
+                 UNION SELECT f.memory_id FROM behind b CROSS JOIN dreamt d ON d.kind = 'memory' AND d.item = b.id
+                 CROSS JOIN dreamt_from f ON f.dream_id = d.dream_id AND f.is_source)
                SELECT DISTINCT m.run_id FROM behind b JOIN memories m ON m.id = b.id
                WHERE m.outside AND m.source NOT IN ('dream','merge')"#,
             memory
@@ -78,18 +81,50 @@ pub(super) struct Dreamt {
 /// owner has edited since is theirs.
 pub(super) async fn dreamt_of(db: &mut SqliteConnection, memories: &[i64]) -> Result<Vec<Dreamt>, Error> {
     let memories = Json(memories);
+    // The joins in this order, or SQLite begins each step with all dreams.
     Ok(sqlx::query_as!(
         Dreamt,
         r#"WITH RECURSIVE made(id) AS (
              SELECT value FROM json_each(?1)
-             UNION SELECT n.id FROM made JOIN memories m ON m.id = made.id
-             JOIN memories n ON n.id = m.replaced_by AND n.source IN ('dream','merge')
-             UNION SELECT d.item FROM made JOIN dreamt_from f ON f.memory_id = made.id
-             JOIN dreamt d ON d.dream_id = f.dream_id AND d.kind = 'memory')
-           SELECT m.id AS "id!", m.content, m.outside AS "outside: bool" FROM made JOIN memories m ON m.id = made.id
+             UNION SELECT n.id FROM made CROSS JOIN memories m ON m.id = made.id
+             CROSS JOIN memories n ON n.id = m.replaced_by AND n.source IN ('dream','merge')
+             -- Also if the merge was undone since.
+             UNION SELECT w.item FROM made CROSS JOIN changed p ON p.kind = 'memory' AND p.item = made.id
+             CROSS JOIN changes c ON c.id = p.change_id AND c.what = 'merged'
+             CROSS JOIN changed w ON w.change_id = c.id AND w.kind = 'memory' AND w.before IS NULL
+             UNION SELECT d.item FROM made CROSS JOIN dreamt_from f ON f.memory_id = made.id AND f.is_source
+             CROSS JOIN dreamt d ON d.dream_id = f.dream_id AND d.kind = 'memory')
+           SELECT m.id AS "id!", m.content, m.outside AS "outside: bool" FROM made CROSS JOIN memories m ON m.id = made.id
            WHERE m.source = 'dream' AND m.state = 'active' AND m.id NOT IN (SELECT value FROM json_each(?1))
            ORDER BY m.id"#,
         memories
+    )
+    .fetch_all(db)
+    .await?)
+}
+
+/// Those of these dreams that were made from something that was taken back, or that a loop has retired because it did harm.
+/// What is in `back` counts as being there.
+pub(super) async fn lost_their_source(
+    db: &mut SqliteConnection,
+    dreams: &[i64],
+    back: &[i64],
+) -> Result<Vec<i64>, Error> {
+    let (dreams, back) = (Json(dreams), Json(back));
+    Ok(sqlx::query_scalar!(
+        r#"WITH RECURSIVE behind(dream, id) AS (
+             SELECT m.id, m.id FROM json_each(?1) j CROSS JOIN memories m ON m.id = j.value WHERE m.source = 'dream'
+             UNION SELECT b.dream, m.id FROM behind b CROSS JOIN memories m ON m.replaced_by = b.id
+             UNION SELECT b.dream, f.part FROM behind b CROSS JOIN merged_from f ON f.memory = b.id
+             UNION SELECT b.dream, f.memory_id FROM behind b CROSS JOIN dreamt d ON d.kind = 'memory' AND d.item = b.id
+             CROSS JOIN dreamt_from f ON f.dream_id = d.dream_id AND f.is_source)
+           SELECT DISTINCT b.dream AS "dream!: i64" FROM behind b
+           CROSS JOIN memories m ON m.id = b.id AND m.state = 'deleted' AND m.id <> b.dream
+           CROSS JOIN changes c ON c.id = (SELECT MAX(change_id) FROM changed WHERE kind = 'memory' AND item = m.id)
+           WHERE m.id NOT IN (SELECT value FROM json_each(?2)) AND (c.what = 'undone'
+             OR EXISTS (SELECT 1 FROM acts WHERE change_id = c.id AND loop = 'memories' AND measured ->> 'bad' IS NOT NULL))"#,
+        dreams,
+        back
     )
     .fetch_all(db)
     .await?)

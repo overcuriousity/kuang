@@ -1,0 +1,50 @@
+{
+  "db_name": "SQLite",
+  "query": "WITH RECURSIVE made(id) AS (\n             SELECT value FROM json_each(?1)\n             UNION SELECT n.id FROM made CROSS JOIN memories m ON m.id = made.id\n             CROSS JOIN memories n ON n.id = m.replaced_by AND n.source IN ('dream','merge')\n             -- Also if the merge was undone since.\n             UNION SELECT w.item FROM made CROSS JOIN changed p ON p.kind = 'memory' AND p.item = made.id\n             CROSS JOIN changes c ON c.id = p.change_id AND c.what = 'merged'\n             CROSS JOIN changed w ON w.change_id = c.id AND w.kind = 'memory' AND w.before IS NULL\n             UNION SELECT d.item FROM made CROSS JOIN dreamt_from f ON f.memory_id = made.id AND f.is_source\n             CROSS JOIN dreamt d ON d.dream_id = f.dream_id AND d.kind = 'memory')\n           SELECT m.id AS \"id!\", m.content, m.outside AS \"outside: bool\" FROM made CROSS JOIN memories m ON m.id = made.id\n           WHERE m.source = 'dream' AND m.state = 'active' AND m.id NOT IN (SELECT value FROM json_each(?1))\n           ORDER BY m.id",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "memories",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "content",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "memories",
+            "name": "content"
+          }
+        }
+      },
+      {
+        "name": "outside: bool",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "memories",
+            "name": "outside"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "3675cb5dd43e3db27ed97807f143dbe9716d55511607efaaec17796faea5b173"
+}

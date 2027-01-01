@@ -1,6 +1,6 @@
 //! The memories that a dream is made from, and what the texts of dreams have to be.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use jiff::civil::Date;
@@ -11,10 +11,10 @@ use super::Material;
 use super::recipes::Recipe;
 use crate::error::Error;
 use crate::evolution::odds::Random;
-use crate::memory::alike::Aim;
+use crate::memory::alike::{Aim, Frequent};
 use crate::memory::embed::Embedder;
 use crate::memory::search::similarity;
-use crate::memory::words::Words;
+use crate::memory::words::{MOST_SHARED, Words};
 use crate::store::index::Indexed;
 use crate::store::{Dreamable, Store};
 use crate::tools::path::{readable, without_marks};
@@ -27,8 +27,10 @@ pub const MOST_BY_MEANING: usize = 5_000;
 pub const MOST_BY_WORDS: usize = 1_000;
 /// A shorter text says too little.
 const FEWEST_CHARS: usize = 20;
-/// A text with a larger part of its words from another one only repeats that.
-const MOST_SHARED: f64 = 0.7;
+/// A word that a larger part of the memories has says nothing about one of them.
+const FREQUENT: f64 = 1.0 / 3.0;
+/// For so many nights nothing that was looked at is looked at again in the same way.
+pub(super) const NIGHTS_OF_REST: i32 = 14;
 
 /// What dreams are made from.
 #[derive(Clone)]
@@ -70,8 +72,8 @@ impl Drawn {
         }
     }
 
-    /// At most so many pairs, no memory twice.
-    pub(super) fn pairs(&self, most: usize, low: f64, high: f64) -> Vec<usize> {
+    /// At most so many pairs, no memory twice. Those that are `resting` are left out, the lower number first.
+    pub(super) fn pairs(&self, most: usize, low: f64, high: f64, resting: &HashSet<(i64, i64)>) -> Vec<usize> {
         let mut drawn = Vec::new();
         let mut is_drawn = vec![false; self.memories.len()];
         for one in 0..self.memories.len() {
@@ -81,7 +83,11 @@ impl Drawn {
             if is_drawn[one] {
                 continue;
             }
-            let fits = |other: &usize| !is_drawn[*other] && self.are_between(one, *other, low, high);
+            let rests = |other: usize| {
+                let (one, other) = (self.memories[one].id, self.memories[other].id);
+                resting.contains(&(one.min(other), one.max(other)))
+            };
+            let fits = |other: &usize| !is_drawn[*other] && self.are_between(one, *other, low, high) && !rests(*other);
             if let Some(other) = (one + 1..self.memories.len()).find(fits) {
                 (is_drawn[one], is_drawn[other]) = (true, true);
                 drawn.extend([one, other]);
@@ -107,7 +113,7 @@ impl Drawn {
     }
 
     /// What a model is given of these.
-    pub(super) fn material(self, places: &[usize], end: &str, schema: Value, most: u32) -> Material {
+    pub(super) fn material(self, places: &[usize], end: &str, schema: Value) -> Material {
         let chosen: Vec<&Dreamable> = places.iter().map(|place| &self.memories[*place]).collect();
         let lines = chosen.iter().zip(1..).map(|(memory, number)| {
             // As JSON, so that no text can end its quotation.
@@ -120,8 +126,7 @@ impl Drawn {
             schema,
             memories: chosen.iter().map(|memory| memory.id).collect(),
             texts: chosen.iter().map(|memory| memory.content.clone()).collect(),
-            outside: chosen.iter().any(|memory| memory.is_marked),
-            most,
+            outside: false,
         }
     }
 }
@@ -131,16 +136,23 @@ fn alike(one: &[f32], other: &[f32]) -> Option<f64> {
     (one.len() == other.len()).then(|| f64::from(similarity(one, other)))
 }
 
+/// The night since which nothing may have been looked at that is looked at in this one.
+pub(super) fn rested(night: Date) -> Result<String, Error> {
+    let since = night.checked_sub(jiff::Span::new().days(NIGHTS_OF_REST)).map_err(|_| Error::Impossible)?;
+    Ok(since.to_string())
+}
+
 impl Remembered {
     /// Has chance put the memories in an order, without those that are `left_out`, and looks among them for some. Nothing
-    /// with the reason if there are too few.
-    pub(super) async fn draw<T: Send + 'static>(
+    /// with the reason if there are too few, or `none` if nothing is found among them.
+    pub(super) async fn draw(
         &self,
         recipe: &Recipe,
         night: Date,
         left_out: HashSet<i64>,
-        find: impl FnOnce(Drawn) -> T + Send + 'static,
-    ) -> Result<Result<T, String>, Error> {
+        none: &str,
+        find: impl FnOnce(Drawn) -> Option<Material> + Send + 'static,
+    ) -> Result<Result<Material, String>, Error> {
         let memories = self.store.dreamable().await?;
         if memories.len() < FEWEST_MEMORIES {
             let there = match memories.len() {
@@ -160,7 +172,11 @@ impl Remembered {
         let work = move || find(drawn(memories, vectors, &left_out, &mut random));
         // A chat must not wait for it.
         let found = tokio::task::spawn_blocking(work).await;
-        found.map(Ok).map_err(|error| OcError::internal(format!("looking for memories has failed: {error}")).into())
+        let found = found.map_err(|error| OcError::internal(format!("looking for memories has failed: {error}")))?;
+        let Some(mut material) = found else { return Ok(Err(none.to_owned())) };
+        // Only of these few, because that takes long for thousands.
+        material.outside = !self.store.uncleared_among(&material.memories).await?.is_empty();
+        Ok(Ok(material))
     }
 }
 
@@ -170,22 +186,27 @@ fn drawn(
     left_out: &HashSet<i64>,
     random: &mut Random,
 ) -> Drawn {
-    let mut vectors: std::collections::HashMap<i64, Vec<f32>> = vectors.into_iter().collect();
+    let mut vectors: HashMap<i64, Vec<f32>> = vectors.into_iter().collect();
     // Some are still to be made, also all of them while their server is away.
     let has_enough = memories.iter().filter(|memory| vectors.contains_key(&memory.id)).count() >= FEWEST_MEMORIES;
-    memories.retain(|memory| !left_out.contains(&memory.id) && (!has_enough || vectors.contains_key(&memory.id)));
     random.shuffle(&mut memories);
     if has_enough {
+        memories.retain(|memory| !left_out.contains(&memory.id) && vectors.contains_key(&memory.id));
         memories.truncate(MOST_BY_MEANING);
         let of = memories.iter().map(|memory| vectors.remove(&memory.id).unwrap_or_default());
         let by = By::Meaning(of.collect());
         return Drawn { memories, by };
     }
+    // Of those that are left out too, or a word that all have would seem rare among a few.
+    let some: Vec<Aim> = memories.iter().take(MOST_BY_WORDS).map(|memory| Aim::of(&memory.content)).collect();
+    let frequent = Frequent::among(&some, FREQUENT);
+    memories.retain(|memory| !left_out.contains(&memory.id));
     memories.truncate(MOST_BY_WORDS);
     let (memories, words): (Vec<Dreamable>, Vec<Aim>) = memories
         .into_iter()
         .map(|memory| {
-            let words = Aim::of(&memory.content);
+            let mut words = Aim::of(&memory.content);
+            frequent.take_from(&mut words);
             (memory, words)
         })
         // Without any it would be far from everything.
@@ -206,8 +227,7 @@ pub(super) fn repeated(texts: &[String], known: &[String]) -> Vec<bool> {
     let mut known: Vec<Words> = known.iter().map(|known| Words::of(known)).collect();
     let is_repeated = |text: &String| {
         let words = Words::of(text);
-        let is_same = |known: &Words| words.share_in(known) > MOST_SHARED && known.share_in(&words) > MOST_SHARED;
-        let is_repeated = known.iter().any(is_same);
+        let is_repeated = known.iter().any(|known| words.are_nearly(known));
         known.push(words);
         is_repeated
     };

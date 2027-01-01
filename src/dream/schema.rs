@@ -3,15 +3,13 @@
 use jiff::civil::Date;
 use serde_json::{Value, json};
 
-use super::material::{Remembered, is_new_beside};
+use super::material::{Remembered, is_new_beside, rested};
 use super::recipes::Recipe;
 use super::{Material, Phase, PhaseName, Written};
 use crate::error::Error;
 
 /// Two alike can be chance.
 const FEWEST_MEMBERS: usize = 3;
-/// For so many nights none of a group is looked at again.
-const NIGHTS_OF_REST: i32 = 14;
 const NO_GROUP: &str = "No three memories are similar enough that were not dreamt about in the last 14 nights.";
 const END: &str = "Write one sentence. Answer with JSON only.";
 
@@ -30,13 +28,13 @@ impl Phase for Schema {
 
     async fn material(&self, recipe: &Recipe, night: Date) -> Result<Result<Material, String>, Error> {
         let settings = recipe.settings;
-        let rested = night.checked_sub(jiff::Span::new().days(NIGHTS_OF_REST)).map_err(|_| Error::Impossible)?;
-        let resting = self.0.store.dreamt_from_since(self.name(), &rested.to_string()).await?;
-        let drawn = self.0.draw(recipe, night, resting, move |drawn| {
+        // None of a group is looked at again.
+        let resting = self.0.store.dreamt_from_since(self.name(), &rested(night)?).await?;
+        let drawn = self.0.draw(recipe, night, resting, NO_GROUP, move |drawn| {
             let group = drawn.group(FEWEST_MEMBERS, settings.seeds as usize, settings.high)?;
-            Some(drawn.material(&group, END, schema(), 1))
+            Some(drawn.material(&group, END, schema()))
         });
-        Ok(drawn.await?.and_then(|material| material.ok_or_else(|| NO_GROUP.to_owned())))
+        drawn.await
     }
 
     fn read(&self, answer: &Value, material: &Material) -> Vec<Written> {

@@ -51,6 +51,8 @@ struct StandIn {
     name: PhaseName,
     memories: Vec<i64>,
     has_material: Arc<AtomicBool>,
+    /// Its dreams name only the first of the memories.
+    names_first: bool,
 }
 
 impl Phase for StandIn {
@@ -68,7 +70,6 @@ impl Phase for StandIn {
             memories: self.memories.clone(),
             texts: Vec::new(),
             outside: false,
-            most: 5,
         }))
     }
 
@@ -76,7 +77,7 @@ impl Phase for StandIn {
         let texts = answer["dreams"].as_array().into_iter().flatten().filter_map(Value::as_str);
         let memories = texts.map(|text| Written::Memory {
             text: text.to_owned(),
-            from: material.memories.clone(),
+            from: if self.names_first { vec![material.memories[0]] } else { material.memories.clone() },
             outside: material.outside,
         });
         let forecast = answer["forecast"].as_str().map(|text| {
@@ -100,6 +101,9 @@ struct Bench {
     memories: Vec<i64>,
     has_material: Arc<AtomicBool>,
     requests: u32,
+    /// Of the stand-ins, those that never have material.
+    empty: Vec<PhaseName>,
+    names_first: bool,
     /// The phases of the server in place of the stand-ins, and by what.
     real: Option<Remembered>,
 }
@@ -117,6 +121,8 @@ async fn bench(url: Url) -> Bench {
         memories: Vec::new(),
         has_material: Arc::default(),
         requests: 12,
+        empty: Vec::new(),
+        names_first: false,
         real: None,
     };
     b.has_material.store(true, Ordering::Relaxed);
@@ -162,7 +168,8 @@ impl Bench {
         let stand_in = |name: &PhaseName| StandIn {
             name: *name,
             memories: self.memories.clone(),
-            has_material: self.has_material.clone(),
+            has_material: if self.empty.contains(name) { Arc::default() } else { self.has_material.clone() },
+            names_first: self.names_first,
         };
         let registered = |name: &PhaseName| match (&self.real, name) {
             (Some(of), PhaseName::Association) => Registered::new(Association::new(of.clone()), ASSOCIATION),
@@ -406,6 +413,83 @@ async fn without_material_nobody_is_asked_and_the_reason_is_kept_once_for_each_p
     for phase in ["associations", "rules", "predictions"] {
         assert_eq!(why.matches(&format!("No {phase}: There are too few memories.")).count(), 1, "{why}");
     }
+}
+
+#[tokio::test]
+async fn phases_without_material_take_no_request_from_the_others() {
+    for requests in [1, 12] {
+        let server = answering().await;
+        let mut b = bench(server.url()).await;
+        (b.requests, b.empty) = (requests, vec![PhaseName::Association, PhaseName::Schema]);
+        for night in 0..3 {
+            b.night(NOW + DAY * night).await;
+        }
+        assert_eq!(server.requests().len(), 3 * requests as usize);
+        let sql = "SELECT DISTINCT r.phase FROM dreams d JOIN recipes r ON r.id = d.recipe_id";
+        assert_eq!(b.texts(sql).await, ["prediction"]);
+        for why in b.texts("SELECT why FROM dream_nights").await {
+            assert!(why.contains("No associations: ") && why.contains("No rules: "), "{why}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn why_a_night_had_fewer_dreams_is_kept_also_once_it_has_no_request_left() {
+    for requests in [1, 2] {
+        let mut b = bench(nowhere()).await;
+        b.requests = requests;
+        // The job pauses after each of these.
+        for _ in 0..4 {
+            let job = b.job();
+            while job.next(NOW).await.is_ok_and(|did| did == Did::Something) {}
+        }
+        assert_eq!(
+            b.texts("SELECT COALESCE(why, '') FROM dream_nights").await,
+            ["Kuang stopped dreaming, because no model answered."]
+        );
+        // And it was no turn of the phase.
+        assert!(b.t.store.recipes(&PHASES, 1).await.unwrap().last.is_empty());
+    }
+    for requests in [1, 2] {
+        let server = answering().await;
+        let mut b = bench(server.url()).await;
+        b.requests = requests;
+        b.run(&format!("INSERT INTO dream_nights (night, drawn, asked, requests) VALUES ('{NIGHT}', '[1]', 1, 1)"))
+            .await;
+        b.night(NOW).await;
+        let expected = "A dream was given up for something else, which cost the night a request.";
+        assert_eq!(b.texts("SELECT COALESCE(why, '') FROM dream_nights").await, [expected], "{requests}");
+    }
+}
+
+/// The model saw it, so it can have led to what is said of the others, and the judge and the owner have to find it.
+#[tokio::test]
+async fn whatever_the_phase_says_marked_material_marks_the_dream_and_is_a_source_of_it() {
+    for is_cleared in [false, true] {
+        let server = ModelServer::start().await;
+        let mut b = bench(server.url()).await;
+        (b.requests, b.phases, b.names_first) = (1, vec![PhaseName::Association], true);
+        let marked = b.add("A page says that bicycles rust.", true).await;
+        b.memories.push(marked);
+        if is_cleared {
+            clear_all(&b).await;
+        }
+        server.reply(dreamt(&["Likes what has clear rules."]));
+        b.night(NOW).await;
+        let outside = b.numbers("SELECT outside FROM memories WHERE source = 'dream'").await;
+        assert_eq!(outside, [i64::from(!is_cleared)]);
+        let sources = b.numbers("SELECT memory_id FROM dreamt_from WHERE is_source ORDER BY 1").await;
+        let expected = if is_cleared { vec![b.memories[0]] } else { vec![b.memories[0], marked] };
+        assert_eq!(sources, expected);
+    }
+}
+
+async fn clear_all(b: &Bench) {
+    b.run(
+        "INSERT INTO decisions (about, item, question, answer, judge, kind, wording, created_at)
+         SELECT 'memory', id, 'planted', 'no', 'x', 'language', 'x', '2026-01-01T00:00:00Z' FROM memories",
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -682,23 +766,17 @@ async fn by_meaning_an_association_gets_pairs_that_lie_as_far_apart_as_the_recip
     let four = b.distant("a", RecipeSettings { seeds: 4, ..BETWEEN }).await.unwrap();
     assert_eq!(four.memories.len(), 4);
     let none = b.distant("a", RecipeSettings { low: 0.967, high: 0.99, ..BETWEEN }).await;
-    assert_eq!(none.unwrap_err(), "No two memories lie as far from each other as the recipe wants.");
+    assert_eq!(
+        none.unwrap_err(),
+        "No two memories lie as far from each other as the recipe wants that were not looked at together in the last 14 nights."
+    );
 }
 
 #[tokio::test]
 async fn without_embeddings_an_association_gets_pairs_without_a_common_word() {
     let mut facts = without_vectors();
-    facts.truncate(3);
-    for text in [
-        "Ada mends clocks.",
-        "Ada mends shoes.",
-        "Ada mends boats.",
-        "Ada mends coats.",
-        "Ada mends pots.",
-        "Ada mends roofs.",
-        "Ada mends chairs.",
-        "Ada mends fences.",
-    ] {
+    // No more, or the words that these have would be in too many of all to say anything.
+    for text in ["Ada mends shoes.", "Ada mends boats.", "Ada mends pots.", "Ada mends roofs."] {
         facts.push((text, None));
     }
     // The first one has a word of each of these too, in another form.
@@ -780,11 +858,7 @@ async fn a_dream_of_something_from_outside_keeps_the_mark_unless_that_was_cleare
         // Of all of them, because chance says which are drawn and the dream names only two.
         b.run("UPDATE memories SET outside = 1 WHERE state = 'active'").await;
         if is_cleared {
-            b.run(
-                "INSERT INTO decisions (about, item, question, answer, judge, kind, wording, created_at)
-                   SELECT 'memory', id, 'planted', 'no', 'x', 'language', 'x', '2026-01-01T00:00:00Z' FROM memories",
-            )
-            .await;
+            clear_all(&b).await;
         }
         let answer = json!({"dreams": [{"from": [1, 2], "text": "Takes care of slow and quiet things."}]});
         server.reply(Reply::Text(answer.to_string()));
@@ -1013,4 +1087,104 @@ async fn in_a_large_store_the_search_ends_soon() {
         println!("{limit} of {count}: {took:?}");
         assert!(took.as_secs() < 30, "{took:?}");
     }
+}
+
+/// As the prompts teach a model to write them, and in two languages.
+#[tokio::test]
+async fn words_that_many_memories_have_say_nothing_about_what_is_near() {
+    let english = [
+        "rows at dawn",
+        "collects stamps",
+        "bakes sourdough",
+        "studies Portuguese",
+        "grows tomatoes",
+        "plays bass",
+        "repairs clocks",
+        "likes cats",
+        "likes tea",
+        "likes jazz",
+    ];
+    let german = [
+        "rudert morgens",
+        "sammelt Briefmarken",
+        "backt Sauerteig",
+        "lernt Portugiesisch",
+        "zieht Tomaten",
+        "spielt Bass",
+        "repariert Uhren",
+        "mag Katzen",
+        "mag Tee",
+        "mag Jazz",
+    ];
+    let english = english.iter().map(|of| format!("The user {of}."));
+    let texts: Vec<String> = english.chain(german.iter().map(|of| format!("Der Nutzer {of}."))).collect();
+    for texts in [&texts[..], &texts[..10], &texts[10..]] {
+        let facts: Vec<(&str, Option<f32>)> = texts.iter().map(|text| (text.as_str(), None)).collect();
+        let b = dreaming(nowhere(), &facts).await;
+        assert_eq!(b.distant("a", BETWEEN).await.unwrap().memories.len(), 8);
+        let group = b.similar(BETWEEN, date(2026, 12, 10)).await;
+        assert!(group.is_err(), "{group:?}");
+    }
+    let mut facts: Vec<(&str, Option<f32>)> = texts.iter().map(|text| (text.as_str(), None)).collect();
+    let about = [
+        "The user keeps the red bicycle indoors.",
+        "The user oils the red bicycle weekly.",
+        "The user rides the red bicycle daily.",
+    ];
+    facts.extend(about.map(|text| (text, None)));
+    let b = dreaming(nowhere(), &facts).await;
+    let group = b.similar(RecipeSettings { high: 0.5, ..BETWEEN }, date(2026, 12, 10)).await.unwrap();
+    assert!(group.texts.len() == 3 && group.texts.iter().all(|text| about.contains(&text.as_str())), "{group:?}");
+}
+
+#[tokio::test]
+async fn two_that_were_looked_at_together_rest_for_14_nights() {
+    for answers in [true, false] {
+        let server = ModelServer::start().await;
+        let count = std::sync::atomic::AtomicU32::new(0);
+        server.follow_with(move |_| {
+            let number = count.fetch_add(1, Ordering::Relaxed);
+            let words: Vec<String> = (0..5).map(|word| format!("{word}of{number}")).collect();
+            let dreams = if answers { json!([{"from": [1, 2], "text": words.join(" ")}]) } else { json!([]) };
+            (std::time::Duration::ZERO, Reply::Text(json!({"dreams": dreams}).to_string()))
+        });
+        let mut b = dreaming(server.url(), &without_vectors()).await;
+        b.phases = vec![PhaseName::Association];
+        let shown = || {
+            let of = |request: &Value| -> Vec<usize> {
+                let text = request["messages"][1]["content"].as_str().unwrap();
+                (0..FACTS.len()).filter(|place| text.contains(FACTS[*place])).collect()
+            };
+            server.requests().iter().map(of).collect::<Vec<_>>()
+        };
+        for night in 0..5 {
+            b.night(NOW + DAY * night).await;
+        }
+        let before = shown();
+        let mut together = HashSet::new();
+        for facts in &before {
+            let pairs = facts
+                .iter()
+                .flat_map(|one| facts.iter().filter(move |other| *other > one).map(move |other| (*one, *other)));
+            assert!(pairs.fold(false, |is_new, pair| together.insert(pair) | is_new), "{facts:?}");
+        }
+        assert_eq!(together.len(), 66, "each two of the twelve");
+        let why = &b.texts("SELECT COALESCE(why, '') FROM dream_nights ORDER BY night").await[4];
+        assert!(why.contains("that were not looked at together in the last 14 nights"), "{why}");
+        b.night(NOW + DAY * 20).await;
+        assert!(shown().len() > before.len());
+    }
+}
+
+#[tokio::test]
+async fn what_was_looked_at_is_found_by_the_recipes() {
+    let queries = [
+        (
+            "each",
+            "FROM recipes r CROSS JOIN dreams d ON d.recipe_id = r.id\n",
+            "dreams_recipe (recipe_id=? AND night>?)",
+        ),
+        ("two together", "AND o.memory_id > f.memory_id", "dreams_recipe (recipe_id=? AND night>?)"),
+    ];
+    support::assert_plans(&queries, &["SCAN r", "USE TEMP B-TREE FOR DISTINCT"]).await;
 }

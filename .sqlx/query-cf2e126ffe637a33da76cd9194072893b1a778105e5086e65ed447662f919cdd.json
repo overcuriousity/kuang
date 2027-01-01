@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT drawn AS \"drawn: Json<Vec<i64>>\", place, asked AS \"asked: bool\", requests AS \"requests: u32\",\n                      away AS \"away: u32\", why\n               FROM dream_nights WHERE night = ?",
+  "query": "SELECT drawn AS \"drawn: Json<Vec<i64>>\", place, asked AS \"asked: bool\", requests AS \"requests: u32\",\n                      away AS \"away: u32\", why, idle AS \"idle: Json<Vec<i64>>\"\n               FROM dream_nights WHERE night = ?",
   "describe": {
     "columns": [
       {
@@ -68,6 +68,17 @@
             "name": "why"
           }
         }
+      },
+      {
+        "name": "idle: Json<Vec<i64>>",
+        "ordinal": 6,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "dream_nights",
+            "name": "idle"
+          }
+        }
       }
     ],
     "parameters": {
@@ -79,8 +90,9 @@
       false,
       false,
       false,
-      true
+      true,
+      false
     ]
   },
-  "hash": "c2185b9dd9374c75fdcebf55b69afb714eb7bad918d3e3b8dc98793809080d1e"
+  "hash": "cf2e126ffe637a33da76cd9194072893b1a778105e5086e65ed447662f919cdd"
 }
