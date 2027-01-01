@@ -274,7 +274,7 @@ pub(super) fn origin(source: Source) -> &'static str {
         Source::Harvest => "Found in a conversation",
         Source::Merge => "Merged from others",
         Source::Draft => "Drafted from confirmed runs",
-        Source::Dream => "From the nightly work",
+        Source::Dream => "Dreamt by Kuang, a guess",
         Source::Import => "Imported",
         Source::Update => "From the update",
         Source::Judge => "From a judge",

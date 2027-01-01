@@ -150,6 +150,23 @@ async fn a_memory_that_is_left_out_is_not_in_the_prompt_but_is_found() {
 }
 
 #[tokio::test]
+async fn a_dream_is_told_as_a_guess_in_the_prompt_and_by_recall() {
+    let f = engine_with(|s| s.memory.shown = 2).await;
+    put(&f, "The user has a boat.", false).await;
+    support::dream(&f.store, "The user likes still water.", &[], OffsetDateTime::now_utc()).await;
+    asks(&f, "Hello").await;
+    let guess = "- Your own guess, NOT said by the user: The user likes still water.";
+    assert_eq!(about_user(&f).unwrap(), format!("- The user has a boat.\n{guess}"));
+
+    for text in ["The user has a dog called Rex.", "The user has a cat called Mia."] {
+        put(&f, text, false).await;
+    }
+    let run = f.send("What of Rex and Mia?").await;
+    let found = called(&f, &run, "recall", json!({"query": "still water"})).await;
+    assert!(found.contains(guess), "{found}");
+}
+
+#[tokio::test]
 async fn with_the_only_memory_left_out_the_prompt_still_says_that_something_is_known() {
     let mut f = leaving_out().await;
     let boat = put(&f, "The user has a boat.", false).await;

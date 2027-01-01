@@ -96,6 +96,35 @@ async fn a_memory_without_a_quotation_names_its_conversation() {
 }
 
 #[tokio::test]
+async fn a_dream_is_shown_as_a_guess_with_what_it_was_made_from_until_the_owner_edits_it() {
+    let g = garden().await;
+    let (one, two) = (add(&g, noted("The user rows.")).await, add(&g, noted("The user rises early.")).await);
+    let t = &g.a.st;
+    let dream = support::dream_in(&g.store, &t.pool, "The user has little time at dawn.", &[one, two], now()).await;
+    let page = g.page("/memories").await;
+    let links: Vec<String> = [one, two]
+        .iter()
+        .map(|id| {
+            format!(
+                "<a class=\"oc-link--data\" href=\"/memories?state=all&#38;before={}#memory-{id}\">memory {id}</a>",
+                id + 1
+            )
+        })
+        .collect();
+    let entry = item(&page, &format!("memory-{dream}"));
+    has(entry, &["Dreamt by Kuang, a guess", &format!("Dreamt from {}", links.join(", ")), "Edit", "Delete"]);
+    assert!(!item(&page, &format!("memory-{one}")).contains("Dreamt"));
+    assert_eq!(listed(&g.page("/memories?source=dream").await, "memory"), [dream.to_string()]);
+
+    g.done(&format!("/memories/{dream}/edit"), "content=The+user+has+no+time+at+dawn.").await;
+    let own = g.store.memory(dream).await.unwrap().unwrap().replaced_by.unwrap();
+    let page = g.page("/memories").await;
+    let entry = item(&page, &format!("memory-{own}"));
+    has(entry, &["Written by you", "The user has no time at dawn."]);
+    assert!(!entry.contains("a guess"), "{entry}");
+}
+
+#[tokio::test]
 async fn a_memory_from_outside_is_marked_here_and_in_the_log_with_where_it_came_from() {
     let g = garden().await;
     let (run, asked, _) = g.answered("Read the page.", "Read.").await;

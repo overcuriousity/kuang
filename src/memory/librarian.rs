@@ -20,7 +20,10 @@ use super::pairs::{PairParts, Pairs};
 use super::unjudged::{Unjudged, UnjudgedParts};
 use crate::background::looping::{Looping, guarded};
 use crate::config::Settings;
-use crate::dream::{DreamParts, Dreams};
+use crate::dream::association::Association;
+use crate::dream::material::Remembered;
+use crate::dream::schema::Schema;
+use crate::dream::{DreamParts, Dreams, Registered};
 use crate::error::Error;
 use crate::evolution::cases::{CaseParts, Cases};
 use crate::evolution::causes::{CauseParts, Causes};
@@ -322,13 +325,22 @@ pub(crate) fn jobs(parts: &ServiceParts) -> Vec<Box<dyn AnyJob>> {
                     store: store.clone(),
                     backends: parts.remembering.clone(),
                     redactor: parts.redactor.clone(),
-                    phases: Vec::new(),
+                    phases: if settings.memory.enabled { phases(parts) } else { Vec::new() },
                     requests: settings.evolution.dream_requests,
                 })
             }),
         })));
     }
     jobs
+}
+
+/// The ways in which Kuang dreams. A new one is added here.
+fn phases(ServiceParts { store, embedder, prompts, .. }: &ServiceParts) -> Vec<Registered> {
+    let remembered = Remembered { store: store.clone(), embedder: embedder.clone(), seed: String::new() };
+    vec![
+        Registered::new(Association::new(remembered.clone()), prompts.dream_association.clone()),
+        Registered::new(Schema::new(remembered), prompts.dream_schema.clone()),
+    ]
 }
 
 pub struct LibrarianParts {

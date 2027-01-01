@@ -62,6 +62,7 @@ kuang chat "Remind me tomorrow at 09:00 to water the plants"
 Kuang keeps what will still be true later, in the same database as everything else:
 
 - **Memories**: facts about you, such as where you live or how you like your answers. Kuang saves them in the chat, and also looks for them in the background in conversations that have been quiet for a while. Each says where it came from. When there is no room for all, those come first that have helped earlier answers. About one in ten is left out of an answer by chance, to see whether it helps, so now and then an answer lacks something that Kuang knows. It can still look it up. The Loops page shows how answers went with and without, and `[app.evolution] enabled = false` turns this off.
+- **Dreams**: memories that Kuang makes at night from others, as below. They are guesses.
 - **Skills**: how something is done, step by step. Kuang saves them in the chat, and writes one by itself after work with at least three tool calls that was confirmed, by a check of a worker, by a judge who finds that an answer did what you had asked for, by your next message or by your `/good`. The list of skills that the model is given counts all of these as confirmed. A judge says first whether such work can come up again and whether there is a skill for it already.
 - **Your earlier messages** can be searched, by you and by Kuang.
 
@@ -85,6 +86,24 @@ kuang skills use save-database 1
 In a chat, `/memory` says how much there is, and `/rebuild-index` makes the search index again.
 
 Memories and skills go to your model server with your messages, but not to guests, and memories not to workers. `app.roles.memory` names another model for the work in the background, which gives way while an answer is being written.
+
+### Dreams
+
+At night, when all else is done, the model of `app.roles.memory` is given some of your memories and asked for something new: what connects a few that seem to have nothing to do with each other, or the general rule behind similar ones. Mostly it finds nothing, and then nothing is saved. What it finds is a memory like the others, with these differences:
+
+- It is a guess, and can be wrong. The model is told that it is its own guess and that you have not said it, and the Memories page says "Dreamt by Kuang, a guess" and links to the memories that it was made from. These stay in use.
+- When it contradicts something that is no guess, or says the same, it gives way.
+- If one of the memories behind it may come from a text from elsewhere, it is marked too, and a judge is asked about it in the same way.
+- If one of them is retired because it did harm, or taken back with all that came from one page, file or run, the dream goes too.
+- You can edit or delete it. An edited one is your own, and one that you have deleted is not dreamt again while it can still be brought back.
+
+It takes at least 10 memories. Up to 12 requests are made in a night, and answers and workers go first. `kuang night` does it at once.
+
+```toml
+[app.evolution]
+dreams = false         # no dreams
+# dream_requests = 5   # or fewer requests in a night, 0 to 50
+```
 
 ### Search by meaning
 

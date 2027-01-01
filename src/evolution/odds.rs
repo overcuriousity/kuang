@@ -123,6 +123,14 @@ impl Random {
         (((mixed ^ (mixed >> 31)) >> 11) as f64 + 0.5) / (1_u64 << 53) as f64
     }
 
+    /// Puts them in an order in which each can come first.
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "a share of a length is a place")]
+    pub fn shuffle<T>(&mut self, items: &mut [T]) {
+        for left in (2..=items.len()).rev() {
+            items.swap(left - 1, ((self.share() * left as f64) as usize).min(left - 1));
+        }
+    }
+
     /// One draw from Beta(`a`, `b`).
     pub fn beta(&mut self, a: u32, b: u32) -> f64 {
         // A gamma distribution with a whole number is the time until so many events.

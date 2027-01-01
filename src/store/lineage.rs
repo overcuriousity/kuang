@@ -30,6 +30,24 @@ impl Store {
         Ok(rows.fetch_all(&self.pool).await?.into_iter().map(|row| (row.one, row.other)).collect())
     }
 
+    /// For each of these memories that a dream has written, those that it was made from and that are still there, whatever
+    /// their state is.
+    pub(crate) async fn sources_of(&self, memories: &[i64]) -> Result<Vec<(i64, i64)>, Error> {
+        let memories = Json(memories);
+        let rows = sqlx::query!(
+            r#"WITH RECURSIVE written(memory, part) AS (
+                 SELECT m.id, m.id FROM json_each(?) j JOIN memories m ON m.id = j.value WHERE m.source = 'dream'
+                 UNION SELECT w.memory, m.id FROM written w JOIN memories m ON m.replaced_by = w.part
+                 WHERE m.source = 'dream')
+               SELECT DISTINCT w.memory AS "memory!: i64", s.id AS "source!: i64"
+               FROM written w JOIN dreamt d ON d.kind = 'memory' AND d.item = w.part
+               JOIN dreamt_from f ON f.dream_id = d.dream_id JOIN memories s ON s.id = f.memory_id
+               WHERE s.purged_at IS NULL ORDER BY w.memory, s.id"#,
+            memories
+        );
+        Ok(rows.fetch_all(&self.pool).await?.into_iter().map(|row| (row.memory, row.source)).collect())
+    }
+
     /// The runs from which a dream has its text from outside, by way of what it was made from, and whether these are all.
     pub(crate) async fn runs_behind_dream(&self, memory: i64) -> Result<(Vec<i64>, bool), Error> {
         let rows = sqlx::query_scalar!(

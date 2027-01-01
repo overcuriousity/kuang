@@ -61,6 +61,26 @@ pub fn any_of(terms: &[String]) -> Option<String> {
     (!terms.is_empty()).then(|| terms.join(" OR "))
 }
 
+/// The different words of a text. Of a script without spaces, each two characters that stand together count as one.
+pub(crate) struct Words(HashSet<String>);
+
+impl Words {
+    pub(crate) fn of(text: &str) -> Self {
+        let words = runs(text).into_iter().flat_map(|run| match run {
+            Run::Word(word) => vec![folded(&word)],
+            Run::Unspaced(chars) if chars.len() == 1 => vec![folded(&chars[0])],
+            Run::Unspaced(chars) => chars.windows(2).map(|pair| folded(&pair.concat())).collect(),
+        });
+        Self(words.collect())
+    }
+
+    /// Which part of them the other text has too. None of a text without words.
+    #[expect(clippy::cast_precision_loss, reason = "no text has so many words")]
+    pub(crate) fn share_in(&self, other: &Self) -> f64 {
+        self.0.intersection(&other.0).count() as f64 / self.0.len().max(1) as f64
+    }
+}
+
 fn term(word: &str) -> String {
     start_of(word).map_or_else(|| quoted(word), |start| format!("{}*", quoted(&start)))
 }
@@ -289,6 +309,14 @@ mod tests {
         assert_eq!(query("緑茶を").unwrap(), "\"緑 茶\" OR \"茶 を\"");
         assert_eq!(query("茶").unwrap(), "\"茶\"");
         assert_eq!(indexed("ｶﾞｽ ＡＢＣ"), "ガ ス ABC");
+    }
+
+    #[test]
+    fn the_share_of_words_goes_by_each_word_once_and_by_pairs_without_spaces() {
+        let share = |one: &str, other: &str| Words::of(one).share_in(&Words::of(other));
+        assert!((share("Tea, tea and CAFÉ", "cafe or tea") - 2.0 / 3.0).abs() < 1e-9);
+        assert!((share("毎朝緑茶", "緑茶を毎晩") - 1.0 / 3.0).abs() < 1e-9);
+        assert!(share("?!", "?!") < 1e-9);
     }
 
     #[test]

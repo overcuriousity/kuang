@@ -10,7 +10,7 @@ use crate::evolution::odds::Random;
 use crate::evolution::rules::{DREAM_BEFORE, DREAM_NIGHTS};
 
 /// In the prompt of a phase, what stands below is the form of the answer. Code reads that, so no recipe changes it.
-const FORMAT: &str = "<!-- format -->";
+pub(crate) const FORMAT: &str = "<!-- format -->";
 
 /// What a phase does with them stands there. Between which numbers they lie is in `rules.rs`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]

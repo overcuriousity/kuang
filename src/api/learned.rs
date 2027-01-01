@@ -80,6 +80,8 @@ struct MemoryView {
     /// The run that has saved it. Of one that was found later in a conversation, the run in which you said it.
     run: Option<i64>,
     replaced_by: Option<i64>,
+    /// The memories that it was made from, if its source is `dream`. Then it is a guess.
+    dreamt_from: Vec<i64>,
     #[serde(with = "time::serde::rfc3339")]
     created_at: OffsetDateTime,
 }
@@ -102,6 +104,7 @@ impl From<Memory> for MemoryView {
             quote: memory.quote,
             run: memory.run_id,
             replaced_by: memory.replaced_by,
+            dreamt_from: Vec::new(),
             created_at: memory.created_at,
         }
     }
@@ -117,7 +120,8 @@ struct MemoriesView {
 }
 
 fn views(memories: Vec<MemoryDetail>) -> Vec<MemoryView> {
-    memories.into_iter().map(|detail| detail.memory.into()).collect()
+    let view = |MemoryDetail { memory, dreamt_from, .. }| MemoryView { dreamt_from, ..memory.into() };
+    memories.into_iter().map(view).collect()
 }
 
 /// At most 20 memories, the newest first.

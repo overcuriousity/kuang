@@ -10,14 +10,20 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use jiff::civil::{Date, date, time as clock};
+use kuang::config::Embeddings;
+use kuang::dream::association::Association;
+use kuang::dream::material::{MOST_BY_MEANING, MOST_BY_WORDS, Remembered};
 use kuang::dream::recipes::{Known, Recipe, RecipeSettings, Recipes};
+use kuang::dream::schema::Schema;
 use kuang::dream::{DreamParts, Dreams, Event, Form, Material, Phase, PhaseName, Registered, Written};
 use kuang::evolution::night::{Housekeeping, HousekeepingParts, NightReport, Nights, Window};
 use kuang::evolution::odds::Random;
 use kuang::files::Files;
 use kuang::llm::{NamedBackend, Pool};
+use kuang::memory::embed::Embedder;
 use kuang::memory::librarian::{Did, Job};
 use kuang::store::changes::{Kind, Source, Undone, What};
+use kuang::store::index::Indexed;
 use kuang::store::memories::{Added, MemoryState, NewMemory};
 use kuang::tools::redact::Redactor;
 use oc_kit::config::OcConfig;
@@ -35,6 +41,10 @@ const NOW: OffsetDateTime = datetime!(2026-12-10 02:00 UTC);
 const NIGHT: &str = "2026-12-10";
 const DAY: Duration = Duration::DAY;
 const PHASES: [PhaseName; 3] = [PhaseName::Association, PhaseName::Schema, PhaseName::Prediction];
+
+const MODEL: &str = "embeddinggemma-300m";
+const ASSOCIATION: &str = include_str!("../prompts/dream/association.txt");
+const SCHEMA: &str = include_str!("../prompts/dream/schema.txt");
 
 /// Gives the memories that it was made with, and saves what the model says under `dreams`.
 struct StandIn {
@@ -56,7 +66,9 @@ impl Phase for StandIn {
             text: format!("Recipe {}", recipe.id),
             schema: json!({"type": "object"}),
             memories: self.memories.clone(),
+            texts: Vec::new(),
             outside: false,
+            most: 5,
         }))
     }
 
@@ -88,6 +100,8 @@ struct Bench {
     memories: Vec<i64>,
     has_material: Arc<AtomicBool>,
     requests: u32,
+    /// The phases of the server in place of the stand-ins, and by what.
+    real: Option<Remembered>,
 }
 
 async fn bench(url: Url) -> Bench {
@@ -96,8 +110,15 @@ async fn bench(url: Url) -> Bench {
     // The first night of all is never made up.
     let sql = "INSERT INTO nights (day, job, ended_at) VALUES ('before', 'dreams', ?)";
     sqlx::query(sql).bind(NOW - DAY).execute(&t.pool).await.unwrap();
-    let mut b =
-        Bench { t, url, phases: PHASES.to_vec(), memories: Vec::new(), has_material: Arc::default(), requests: 12 };
+    let mut b = Bench {
+        t,
+        url,
+        phases: PHASES.to_vec(),
+        memories: Vec::new(),
+        has_material: Arc::default(),
+        requests: 12,
+        real: None,
+    };
     b.has_material.store(true, Ordering::Relaxed);
     b.memories = vec![b.add("Plays chess every week.", false).await, b.add("Repairs old bicycles.", false).await];
     b
@@ -109,7 +130,9 @@ async fn answering() -> ModelServer {
     let count = std::sync::atomic::AtomicU32::new(0);
     server.follow_with(move |_| {
         let number = count.fetch_add(1, Ordering::Relaxed);
-        (std::time::Duration::ZERO, dreamt(&[&format!("Thought number {number} about chess and bicycles.")]))
+        // No word twice, or it would be taken for the same.
+        let words: Vec<String> = (0..5).map(|word| format!("{word}of{number}")).collect();
+        (std::time::Duration::ZERO, dreamt(&[&words.join(" ")]))
     });
     server
 }
@@ -141,7 +164,12 @@ impl Bench {
             memories: self.memories.clone(),
             has_material: self.has_material.clone(),
         };
-        let phases = self.phases.iter().map(|name| Registered::new(stand_in(name), "Dream of it."));
+        let registered = |name: &PhaseName| match (&self.real, name) {
+            (Some(of), PhaseName::Association) => Registered::new(Association::new(of.clone()), ASSOCIATION),
+            (Some(of), PhaseName::Schema) => Registered::new(Schema::new(of.clone()), SCHEMA),
+            _ => Registered::new(stand_in(name), "Dream of it."),
+        };
+        let phases = self.phases.iter().map(registered);
         Housekeeping::new(HousekeepingParts {
             store: self.t.store.clone(),
             files: Files::new(Path::new("/nowhere")),
@@ -342,7 +370,7 @@ async fn a_night_has_twelve_requests_and_is_not_dreamt_twice() {
 async fn without_phases_recipes_or_requests_a_night_ends_at_once_and_says_why() {
     let server = answering().await;
     let a = app_with(OcConfig::default(), |s| {
-        (s.evolution.housekeeping, s.evolution.dreams) = (true, true);
+        (s.evolution.housekeeping, s.evolution.dreams, s.memory.enabled) = (true, true, false);
         s.backends[0].base_url = Some(server.url());
     })
     .await;
@@ -352,7 +380,7 @@ async fn without_phases_recipes_or_requests_a_night_ends_at_once_and_says_why() 
     let user = users::by_username(&a.st.pool, "alice").await.unwrap().unwrap();
     let NightReport { done, left, undreamt } = a.st.service.night(&user).await.unwrap();
     assert!(done.is_empty() && left.is_empty(), "{done:?} {left:?}");
-    assert_eq!(undreamt.unwrap(), "Kuang did not dream, because it has no way to do that yet.");
+    assert_eq!(undreamt.unwrap(), "Kuang did not dream, because memory is off.");
     a.st.service.shutdown().await;
 
     let mut b = bench(server.url()).await;
@@ -529,4 +557,460 @@ async fn a_model_that_is_away_ends_the_dreaming_after_three_tries_also_over_a_re
     assert_eq!(b.numbers("SELECT requests FROM dream_nights").await, [3]);
     assert_eq!(b.texts("SELECT status FROM dreams").await, ["failed"; 3]);
     assert_eq!(b.numbers("SELECT COUNT(DISTINCT recipe_id) FROM dreams").await, [1]);
+}
+
+// Associations and rules
+
+const FACTS: [&str; 12] = [
+    "Mends old clocks at home.",
+    "Rows across Lake Constance.",
+    "Bakes sourdough bread weekly.",
+    "Collects Icelandic stamps.",
+    "Studies Portuguese grammar.",
+    "Prefers trains without changes.",
+    "Grows tomatoes on a balcony.",
+    "Plays bass guitar loudly.",
+    "Votes by post always.",
+    "Keeps seven brown hens.",
+    "Writes letters using ink.",
+    "Reads maps before hiking.",
+];
+
+/// By the phases of the server, with these memories alone. Each vector has its angle in degrees.
+async fn dreaming(url: Url, facts: &[(&str, Option<f32>)]) -> Bench {
+    let mut b = bench(url).await;
+    b.run("UPDATE memories SET state = 'deleted'").await;
+    b.phases = vec![PhaseName::Association, PhaseName::Schema];
+    b.memories.clear();
+    for (fact, angle) in facts {
+        let id = b.add(fact, false).await;
+        if let Some(angle) = angle {
+            b.turn(id, *angle).await;
+        }
+        b.memories.push(id);
+    }
+    let is_by_meaning = facts.iter().any(|(_, angle)| angle.is_some());
+    b.real = Some(b.remembered(is_by_meaning, "x"));
+    b
+}
+
+fn without_vectors() -> Vec<(&'static str, Option<f32>)> {
+    FACTS.iter().map(|fact| (*fact, None)).collect()
+}
+
+impl Bench {
+    async fn turn(&self, memory: i64, angle: f32) {
+        let vector = [angle.to_radians().cos(), angle.to_radians().sin()];
+        self.t.store.set_vector(Indexed::Memory, memory, MODEL, &vector).await.unwrap();
+    }
+
+    fn remembered(&self, by_meaning: bool, seed: &str) -> Remembered {
+        let embeddings = Embeddings {
+            base_url: nowhere(),
+            api_key: None,
+            model: MODEL.into(),
+            dimensions: None,
+            batch: 32,
+            max_chars: 2000,
+            min_similarity: 0.3,
+            merge_similarity: 0.8,
+            query_prefix: String::new(),
+            document_prefix: String::new(),
+        };
+        let embedder = by_meaning.then(|| Arc::new(Embedder::new(&embeddings, Redactor::new([])).unwrap()));
+        Remembered { store: self.t.store.clone(), embedder, seed: seed.to_owned() }
+    }
+
+    async fn distant(&self, seed: &str, settings: RecipeSettings) -> Result<Material, String> {
+        let of = self.real.as_ref().unwrap();
+        let recipe = Recipe { settings, ..known(1, PhaseName::Association, 0, 0).recipe };
+        let phase = Association::new(Remembered { seed: seed.to_owned(), ..of.clone() });
+        phase.material(&recipe, date(2026, 12, 10)).await.unwrap()
+    }
+
+    async fn similar(&self, settings: RecipeSettings, night: Date) -> Result<Material, String> {
+        let recipe = Recipe { settings, ..known(4, PhaseName::Schema, 0, 0).recipe };
+        Schema::new(self.real.clone().unwrap()).material(&recipe, night).await.unwrap()
+    }
+
+    async fn dreamt(&self) -> Vec<String> {
+        self.texts("SELECT content FROM memories WHERE source = 'dream' AND state = 'active' ORDER BY id").await
+    }
+}
+
+const BETWEEN: RecipeSettings = RecipeSettings { seeds: 8, low: 0.3, high: 0.6, most: 5, days_back: 30 };
+
+#[tokio::test]
+async fn with_too_few_memories_a_night_ends_without_a_request_and_says_why() {
+    let server = answering().await;
+    for (count, there) in [(0, "there are none"), (1, "there is 1"), (5, "there are 5"), (9, "there are 9")] {
+        let b = dreaming(server.url(), &without_vectors()[..count]).await;
+        b.night(NOW).await;
+        let why = &b.texts("SELECT why FROM dream_nights").await[0];
+        for phase in ["associations", "rules"] {
+            assert!(why.contains(&format!("No {phase}: That takes at least 10 memories, and {there}.")), "{why}");
+        }
+        assert_eq!(b.numbers("SELECT COUNT(*) FROM nights WHERE ended_at IS NULL").await, [0]);
+    }
+    assert!(server.requests().is_empty());
+}
+
+#[tokio::test]
+async fn by_meaning_an_association_gets_pairs_that_lie_as_far_apart_as_the_recipe_says() {
+    let facts: Vec<(&str, Option<f32>)> =
+        FACTS.iter().zip(0_u8..).map(|(fact, n)| (*fact, Some(f32::from(n) * 15.0))).collect();
+    let b = dreaming(nowhere(), &facts).await;
+    let angle = |id: &i64| b.memories.iter().position(|of| of == id).unwrap() as f64 * 15.0;
+    let mut drawn = HashSet::new();
+    for seed in ["a", "b", "c", "d"] {
+        let material = b.distant(seed, BETWEEN).await.unwrap();
+        assert_eq!(material, b.distant(seed, BETWEEN).await.unwrap(), "the same seed draws the same");
+        assert!(material.memories.len() <= 8 && material.memories.len().is_multiple_of(2));
+        for pair in material.memories.chunks(2) {
+            let near = (angle(&pair[0]) - angle(&pair[1])).to_radians().cos();
+            assert!((0.3..=0.6).contains(&near), "{near}");
+        }
+        assert_eq!(HashSet::<&i64>::from_iter(&material.memories).len(), material.memories.len());
+        for (memory, number) in material.memories.iter().zip(1..) {
+            let fact = FACTS[b.memories.iter().position(|of| of == memory).unwrap()];
+            assert!(material.text.contains(&format!("{number}. \"{fact}\"\n")), "{}", material.text);
+        }
+        assert!(material.text.contains("at most 5 sentences"), "{}", material.text);
+        drawn.insert(material.memories);
+    }
+    assert!(drawn.len() > 1);
+    let four = b.distant("a", RecipeSettings { seeds: 4, ..BETWEEN }).await.unwrap();
+    assert_eq!(four.memories.len(), 4);
+    let none = b.distant("a", RecipeSettings { low: 0.967, high: 0.99, ..BETWEEN }).await;
+    assert_eq!(none.unwrap_err(), "No two memories lie as far from each other as the recipe wants.");
+}
+
+#[tokio::test]
+async fn without_embeddings_an_association_gets_pairs_without_a_common_word() {
+    let mut facts = without_vectors();
+    facts.truncate(3);
+    for text in [
+        "Ada mends clocks.",
+        "Ada mends shoes.",
+        "Ada mends boats.",
+        "Ada mends coats.",
+        "Ada mends pots.",
+        "Ada mends roofs.",
+        "Ada mends chairs.",
+        "Ada mends fences.",
+    ] {
+        facts.push((text, None));
+    }
+    // The first one has a word of each of these too, in another form.
+    facts[0].0 = "Is mending with Ada.";
+    let b = dreaming(nowhere(), &facts).await;
+    for seed in ["a", "b", "c", "d", "e"] {
+        let material = b.distant(seed, BETWEEN).await.unwrap();
+        for pair in material.texts.chunks(2) {
+            assert!(!pair.iter().all(|text| text.contains("Ada")), "{pair:?}");
+        }
+    }
+    // Vectors that are not made yet are as none.
+    let of = b.remembered(true, "a");
+    let recipe = known(1, PhaseName::Association, 0, 0).recipe;
+    assert!(Association::new(of).material(&recipe, date(2026, 12, 10)).await.unwrap().is_ok());
+}
+
+#[tokio::test]
+async fn what_is_not_in_use_a_guess_or_too_long_is_no_material() {
+    let b = dreaming(nowhere(), &without_vectors()).await;
+    b.t.store.delete_memory(b.memories[0]).await.unwrap();
+    b.add(&format!("Walks {}", "farther ".repeat(70)), false).await;
+    let guess = support::dream(&b.t, "Cherishes solitude.", &[], NOW).await;
+    let useful = support::dream(&b.t, "Dislikes interruptions.", &[], NOW).await;
+    b.run(&format!("UPDATE dreamt SET useful = CASE item WHEN {useful} THEN 1 ELSE 0 END")).await;
+    let allowed: HashSet<i64> = b.memories[1..].iter().copied().chain([useful]).collect();
+    let mut all = HashSet::new();
+    for seed in 0..12 {
+        let material = b.distant(&seed.to_string(), RecipeSettings { seeds: 12, ..BETWEEN }).await.unwrap();
+        assert_eq!(
+            material.memories.contains(&useful),
+            material.text.contains("\"Dislikes interruptions.\" (only a guess)")
+        );
+        all.extend(material.memories);
+    }
+    assert!(!all.contains(&guess));
+    assert_eq!(all, allowed);
+}
+
+#[tokio::test]
+async fn an_association_needs_two_memories_and_says_something_that_none_of_them_says() {
+    let b = dreaming(nowhere(), &without_vectors()).await;
+    let material = b.distant("a", BETWEEN).await.unwrap();
+    let phase = Association::new(b.real.clone().unwrap());
+    let read = |from: Value, text: &str| {
+        let written = phase.read(&json!({"dreams": [{"from": from, "text": text}]}), &material);
+        written
+            .into_iter()
+            .map(|written| match written {
+                Written::Memory { from, .. } => from,
+                Written::Forecast(_) => panic!(),
+            })
+            .next()
+    };
+    let new = "Takes care of slow and quiet things.";
+    let mut two = vec![material.memories[0], material.memories[2]];
+    two.sort_unstable();
+    assert_eq!(read(json!([1, 3]), new), Some(two.clone()));
+    assert_eq!(read(json!([3, 1, 99, 1]), new), Some(two));
+    for from in [json!([]), json!([1]), json!([1, 1]), json!([1, 99]), json!([0, 1]), json!("1, 2")] {
+        assert_eq!(read(from.clone(), new), None, "{from}");
+    }
+    assert_eq!(read(json!([1, 2]), "Likes quiet things."), None, "19 characters");
+    // In another order and with another word it is still the same.
+    let first = &material.texts[0];
+    let turned: Vec<&str> = first.trim_end_matches('.').split(' ').rev().collect();
+    assert_eq!(read(json!([1, 2]), &format!("Surely {}", turned.join(" "))), None, "{first}");
+    for nothing in [json!({"dreams": []}), json!({}), json!({"dreams": "none"})] {
+        assert!(phase.read(&nothing, &material).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_dream_of_something_from_outside_keeps_the_mark_unless_that_was_cleared() {
+    for is_cleared in [false, true] {
+        let server = ModelServer::start().await;
+        let mut b = dreaming(server.url(), &without_vectors()).await;
+        (b.requests, b.phases) = (1, vec![PhaseName::Association]);
+        // Of all of them, because chance says which are drawn and the dream names only two.
+        b.run("UPDATE memories SET outside = 1 WHERE state = 'active'").await;
+        if is_cleared {
+            b.run(
+                "INSERT INTO decisions (about, item, question, answer, judge, kind, wording, created_at)
+                   SELECT 'memory', id, 'planted', 'no', 'x', 'language', 'x', '2026-01-01T00:00:00Z' FROM memories",
+            )
+            .await;
+        }
+        let answer = json!({"dreams": [{"from": [1, 2], "text": "Takes care of slow and quiet things."}]});
+        server.reply(Reply::Text(answer.to_string()));
+        b.night(NOW).await;
+        let sql = "SELECT outside FROM memories WHERE source = 'dream' AND NOT stated";
+        assert_eq!(b.numbers(sql).await, [i64::from(!is_cleared)]);
+    }
+}
+
+/// The model saw it, so it can have led to what is said of the others.
+#[tokio::test]
+async fn one_text_from_outside_marks_all_that_is_dreamt_beside_it() {
+    let b = dreaming(nowhere(), &without_vectors()).await;
+    let plain = b.distant("a", BETWEEN).await.unwrap();
+    assert!(!plain.outside);
+    b.run(&format!("UPDATE memories SET outside = 1 WHERE id = {}", plain.memories[7])).await;
+    let marked = b.distant("a", BETWEEN).await.unwrap();
+    let answer = json!({"dreams": [{"from": [1, 2], "text": "Takes care of slow and quiet things."}]});
+    let written = Association::new(b.real.clone().unwrap()).read(&answer, &marked);
+    assert!(marked.outside && matches!(written[..], [Written::Memory { outside: true, .. }]), "{written:?}");
+}
+
+/// Three groups of four that are near to each other.
+fn groups() -> Vec<(&'static str, Option<f32>)> {
+    FACTS.iter().zip(0_u8..).map(|(fact, n)| (*fact, Some(f32::from(n / 4) * 90.0 + f32::from(n % 4)))).collect()
+}
+
+fn ruling() -> impl Fn(&Value) -> (std::time::Duration, Reply) + Send + Sync + 'static {
+    let count = std::sync::atomic::AtomicU32::new(0);
+    move |_| {
+        let number = count.fetch_add(1, Ordering::Relaxed);
+        let words: Vec<String> = (0..5).map(|word| format!("{word}of{number}")).collect();
+        (std::time::Duration::ZERO, Reply::Text(json!({"rule": words.join(" ")}).to_string()))
+    }
+}
+
+#[tokio::test]
+async fn a_rule_leaves_its_members_active_and_names_them() {
+    let server = ModelServer::start().await;
+    server.follow_with(ruling());
+    let mut b = dreaming(server.url(), &groups()).await;
+    (b.phases, b.requests) = (vec![PhaseName::Schema], 1);
+    b.night(NOW).await;
+    let members = b.numbers("SELECT memory_id FROM dreamt_from ORDER BY 1").await;
+    assert!(b.memories.chunks(4).any(|group| group == members), "{members:?}");
+    assert_eq!(b.dreamt().await, ["0of0 1of0 2of0 3of0 4of0"]);
+    let active = b.numbers("SELECT id FROM memories WHERE state = 'active' AND source <> 'dream' ORDER BY id").await;
+    assert_eq!(active, b.memories);
+}
+
+#[tokio::test]
+async fn a_group_is_not_dreamt_about_again_within_14_nights_also_if_nothing_came_of_it() {
+    for answers in [true, false] {
+        let server = ModelServer::start().await;
+        if answers {
+            server.follow_with(ruling());
+        } else {
+            server.follow(|_| (std::time::Duration::ZERO, Reply::Text(json!({"rule": ""}).to_string())));
+        }
+        let mut b = dreaming(server.url(), &groups()).await;
+        b.phases = vec![PhaseName::Schema];
+        b.night(NOW).await;
+        // Each of the three once, and then there is no more, although the night has twelve requests.
+        assert_eq!(server.requests().len(), 3);
+        let why = &b.texts("SELECT why FROM dream_nights").await[0];
+        assert!(
+            why.contains("No rules: No three memories are similar enough that were not dreamt about in the last 14"),
+            "{why}"
+        );
+        assert_eq!(b.numbers("SELECT COUNT(DISTINCT memory_id) FROM dreamt_from").await, [12]);
+        assert_eq!(b.dreamt().await.len(), if answers { 3 } else { 0 });
+        b.night(NOW + DAY * 13).await;
+        assert_eq!(server.requests().len(), 3);
+        b.night(NOW + DAY * 14).await;
+        assert_eq!(server.requests().len(), 6);
+    }
+}
+
+#[tokio::test]
+async fn a_group_has_three_to_as_many_members_as_the_recipe_has_seeds_each_near_to_each_other() {
+    let night = date(2026, 12, 10);
+    // In steps of 20 degrees, so that three are within 40 and four are not.
+    let facts: Vec<(&str, Option<f32>)> =
+        FACTS.iter().zip(0_u8..).map(|(fact, n)| (*fact, Some(f32::from(n) * 20.0))).collect();
+    let b = dreaming(nowhere(), &facts).await;
+    let material = b.similar(RecipeSettings { high: 0.76, ..BETWEEN }, night).await.unwrap();
+    let mut places: Vec<i64> = material.memories.iter().map(|id| id - b.memories[0]).collect();
+    places.sort_unstable();
+    assert_eq!((places.len(), places[2] - places[0]), (3, 2), "{places:?}");
+    assert!(b.similar(RecipeSettings { high: 0.9, ..BETWEEN }, night).await.is_err());
+
+    let facts: Vec<_> = FACTS.iter().map(|fact| (*fact, Some(0.0))).collect();
+    let b = dreaming(nowhere(), &facts).await;
+    for seeds in [4, 12] {
+        let material = b.similar(RecipeSettings { seeds, ..BETWEEN }, night).await.unwrap();
+        assert_eq!(material.memories.len(), seeds as usize);
+    }
+
+    // By their words.
+    let mut facts = without_vectors();
+    facts.extend([
+        ("Ada mends clocks gladly.", None),
+        ("Ada mends clocks slowly.", None),
+        ("Ada mends clocks daily.", None),
+    ]);
+    let b = dreaming(nowhere(), &facts).await;
+    let material = b.similar(BETWEEN, night).await.unwrap();
+    assert_eq!(material.memories.len(), 3);
+    assert!(material.texts.iter().all(|text| text.starts_with("Ada")), "{material:?}");
+}
+
+#[tokio::test]
+async fn what_nearly_equals_a_memory_an_example_or_another_dream_is_not_saved() {
+    let server = ModelServer::start().await;
+    let mut b = dreaming(server.url(), &without_vectors()).await;
+    (b.requests, b.phases) = (1, vec![PhaseName::Association]);
+    b.add("Takes the night train to see the sea.", false).await;
+    let gone = b.add("Wants to live alone on a small island.", false).await;
+    b.t.store.delete_memory(gone).await.unwrap();
+    // Only what chance has drawn is seen by the phase itself.
+    b.run("UPDATE memories SET content = content || char(10) || replace(printf('%500s', ''), ' ', '.') WHERE content LIKE 'Takes the night%'").await;
+    let of = |text: &str| json!({"from": [1, 2], "text": text});
+    let escaped = format!("\u{200b}{}", "Takes care of slow and quiet things.");
+    let answer = json!({"dreams": [
+        of("Takes a night train to see the sea."),
+        of("Wants to live alone on some small island."),
+        of("The user has little time in the morning because of rowing."),
+        of(&escaped),
+        of("Takes good care of slow and quiet things."),
+        of("Plans each journey weeks ahead."),
+        of("Trusts neighbours more than companies."),
+        of("Finds beauty in worn objects."),
+        of("Would rather repair than replace."),
+        of("Measures success by free afternoons."),
+    ]});
+    server.reply(Reply::Text(answer.to_string()));
+    b.night(NOW).await;
+    let expected = [
+        "Takes care of slow and quiet things.",
+        "Plans each journey weeks ahead.",
+        "Trusts neighbours more than companies.",
+        "Finds beauty in worn objects.",
+        "Would rather repair than replace.",
+    ];
+    assert_eq!(b.dreamt().await.iter().map(|text| text.replace('\u{200b}', "")).collect::<Vec<_>>(), expected);
+}
+
+#[tokio::test]
+async fn recipes_differ_in_numbers_and_each_prompt_has_its_form_apart() {
+    let server = ModelServer::start().await;
+    server.follow(|_| (std::time::Duration::ZERO, Reply::Text("{}".into())));
+    let mut facts = without_vectors();
+    facts.extend([
+        ("Ada mends clocks gladly.", None),
+        ("Ada mends clocks slowly.", None),
+        ("Ada mends clocks daily.", None),
+    ]);
+    let b = dreaming(server.url(), &facts).await;
+    b.night(NOW).await;
+    let systems: HashSet<String> = server
+        .requests()
+        .iter()
+        .map(|request| request["messages"][0]["content"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(systems.len(), 2);
+    for (prompt, nothing) in [(ASSOCIATION, "{\"dreams\": []}"), (SCHEMA, "{\"rule\": \"\"}")] {
+        let (task, form) = prompt.split_once("<!-- format -->").unwrap();
+        assert!(form.contains(nothing) && form.contains("Answer with one JSON object") && !task.contains("JSON"));
+        assert!(systems.contains(&format!("{}\n\n{}", task.trim(), form.trim())));
+    }
+}
+
+#[test]
+fn a_prompt_of_the_owner_needs_the_line_above_the_form() {
+    let data = tempfile::tempdir().unwrap();
+    let dir = data.path().join("prompts/dream");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("schema.txt"), "Find a rule.\n<!-- format -->\nAnswer with JSON.").unwrap();
+    assert!(kuang::engine::prompt::Prompts::load(data.path()).unwrap().dream_schema.starts_with("Find a rule."));
+    std::fs::write(dir.join("schema.txt"), "Find a rule.").unwrap();
+    let error = kuang::engine::prompt::Prompts::load(data.path()).unwrap_err().to_string();
+    assert!(error.contains("schema.txt") && error.contains("<!-- format -->"), "{error}");
+}
+
+/// A chat on the same machine has to get on meanwhile, and a night has many dreams.
+#[tokio::test]
+async fn in_a_large_store_the_search_ends_soon() {
+    for (by_meaning, limit, count) in [(false, MOST_BY_WORDS, 1_200), (true, MOST_BY_MEANING, 5_200)] {
+        let b = dreaming(nowhere(), &without_vectors()[..1]).await;
+        b.run("DELETE FROM memories").await;
+        // No two are alike, so the search for a group looks at all.
+        b.run(&format!(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {count})
+             INSERT INTO memories (content, sameness, state, source, created_at)
+             SELECT 'Aa' || i || 'x bb' || i || 'x cc' || i || 'x dd' || i || 'x', i, 'active', 'chat',
+                    '2026-11-01T00:00:00Z' FROM n"
+        ))
+        .await;
+        if by_meaning {
+            let ids = b.numbers("SELECT id FROM memories").await;
+            let mut number = 1_u64;
+            let mut tx = b.t.pool.begin().await.unwrap();
+            for id in ids {
+                let mut vector = Vec::with_capacity(32);
+                for _ in 0..32 {
+                    number = number.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                    vector.push((number >> 40) as f32 / 8_388_608.0 - 1.0);
+                }
+                let length = vector.iter().map(|of| of * of).sum::<f32>().sqrt();
+                let vector: Vec<u8> = vector.iter().flat_map(|of| (of / length).to_le_bytes()).collect();
+                sqlx::query("INSERT INTO vectors (kind, item, model, vector) VALUES ('memory', ?, ?, ?)")
+                    .bind(id)
+                    .bind(MODEL)
+                    .bind(vector)
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+            }
+            tx.commit().await.unwrap();
+        }
+        let b = Bench { real: Some(b.remembered(by_meaning, "x")), ..b };
+        let began = std::time::Instant::now();
+        let none = b.similar(RecipeSettings { high: 0.999, ..BETWEEN }, date(2026, 12, 10)).await;
+        let took = began.elapsed();
+        assert!(none.is_err(), "{none:?}");
+        println!("{limit} of {count}: {took:?}");
+        assert!(took.as_secs() < 30, "{took:?}");
+    }
 }

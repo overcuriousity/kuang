@@ -104,7 +104,7 @@ impl Asker<'_> {
 }
 
 /// A small model repeats the examples of its prompt when it finds nothing else to say.
-pub(super) fn is_an_example(prompt: &str, text: &str) -> bool {
+pub(crate) fn is_an_example(prompt: &str, text: &str) -> bool {
     let (prompt, text) = (sameness(prompt), sameness(text));
     ["", "."].iter().any(|end| prompt.contains(&format!("\"{text}{end}\"")))
 }

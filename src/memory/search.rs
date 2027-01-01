@@ -206,8 +206,17 @@ impl Search {
 }
 
 /// Of two vectors of length 1.
-pub(super) fn similarity(a: &[f32], b: &[f32]) -> f32 {
-    a.iter().zip(b).map(|(a, b)| a * b).sum()
+pub(crate) fn similarity(a: &[f32], b: &[f32]) -> f32 {
+    // Eight sums, which the processor makes at once. A dream compares millions of these.
+    let ((a, a_rest), (b, b_rest)) = (a.as_chunks::<8>(), b.as_chunks::<8>());
+    let rest: f32 = a_rest.iter().zip(b_rest).map(|(a, b)| a * b).sum();
+    let mut sums = [0.0; 8];
+    for (a, b) in a.iter().zip(b) {
+        for (sum, (a, b)) in sums.iter_mut().zip(a.iter().zip(b)) {
+            *sum += a * b;
+        }
+    }
+    sums.iter().sum::<f32>() + rest
 }
 
 /// Reciprocal rank fusion: the scores of the two searches have nothing in common, but their ranks do.

@@ -4,13 +4,17 @@
 //! A phase collects the material and checks the answer, both by code. All else is the same for each of them and stands here:
 //! whose turn it is, the request, and saving what came of it.
 
+pub mod association;
+pub mod material;
 pub mod recipes;
+pub mod schema;
 
 use std::borrow::Cow;
 use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
 use jiff::civil::{Date, Time};
+use oc_kit::OcError;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use time::OffsetDateTime;
@@ -20,15 +24,15 @@ use crate::error::Error;
 use crate::evolution::odds::Random;
 use crate::evolution::rules::DREAM_AWAY;
 use crate::llm::Pool;
-use crate::memory::asking::{Answer, Asker, Question};
+use crate::memory::asking::{Answer, Asker, Question, is_an_example};
 use crate::memory::valid;
-use crate::store::Store;
+use crate::store::{DreamOf, Store};
 use crate::tools::redact::Redactor;
 
 /// For five sentences with what they are made from.
 const MAX_TOKENS: u32 = 1024;
 const TOO_LONG: &str = "What a dream is made from does not fit the model. Check context_size of its backend.";
-const NO_PHASES: &str = "Kuang did not dream, because it has no way to do that yet.";
+const NO_PHASES: &str = "Kuang did not dream, because memory is off.";
 const NO_REQUESTS: &str = "Kuang did not dream, because app.evolution.dream_requests is 0.";
 const NO_RECIPES: &str = "Kuang did not dream, because no recipe is in use.";
 const AWAY: &str = "Kuang stopped dreaming, because no model answered.";
@@ -66,8 +70,12 @@ pub struct Material {
     pub schema: Value,
     /// The memories in it, in their order.
     pub memories: Vec<i64>,
+    /// What they say, in the same order.
+    pub texts: Vec<String>,
     /// Something in it is marked as from outside.
     pub outside: bool,
+    /// How many memories or forecasts are saved at most.
+    pub most: u32,
 }
 
 pub trait Phase: Send + Sync {
@@ -267,6 +275,7 @@ impl Dreams {
             return unless_too_often(store.miss_dream(night).await?, error);
         }
         store.begin_dream(night).await?;
+        let of = DreamOf { night, recipe: recipe.id, material: &material.memories };
         let asked = Question {
             system: &recipe.text(prompt),
             text: material.text.clone(),
@@ -278,17 +287,40 @@ impl Dreams {
             Ok(answer) => answer,
             Err(failure) => {
                 let is_away = !asker.is_about_the_text(&failure.error).await;
-                let away = store.fail_dream(night, recipe.id, failure.backend.as_deref(), is_away, now).await?;
+                let away = store.fail_dream(of, failure.backend.as_deref(), is_away, now).await?;
                 tracing::warn!(night, recipe = recipe.id, error = failure.sentence, is_away, "a dream has failed");
                 let gone = || unless_too_often(away, Error::Endpoint(failure.sentence));
                 return if is_away { gone() } else { Ok(Went::Passed) };
             }
         };
         let written = object.map(|answer| phase.read(&answer, material)).unwrap_or_default();
-        let written: Vec<Written> = written.into_iter().filter_map(fit).collect();
-        let saved = store.save_dream(night, recipe.id, &backend, usage, &written, now).await?;
+        let written = self.new_ones(written, prompt, material.most).await?;
+        let saved = store.save_dream(of, &backend, usage, &written, now).await?;
         tracing::info!(night, recipe = recipe.id, saved, "Kuang has dreamt");
         Ok(Went::Dreamt)
+    }
+
+    /// At most so many of these, without what can be no memory, what the prompt has as an example, and what nearly equals a
+    /// memory, in whatever state that is, or an earlier one of these.
+    async fn new_ones(&self, written: Vec<Written>, prompt: &str, most: u32) -> Result<Vec<Written>, Error> {
+        // Reading the JSON can have uncovered a secret that was written with escapes.
+        let clean = |text: &str| self.parts.redactor.clean_hidden(text);
+        let mut written: Vec<Written> = written.into_iter().filter_map(|of| fit(of, prompt, clean)).collect();
+        let text = |written: &Written| match written {
+            Written::Memory { text, .. } => Some(text.clone()),
+            Written::Forecast(_) => None,
+        };
+        let texts: Vec<String> = written.iter().filter_map(text).collect();
+        if !texts.is_empty() {
+            let known = self.parts.store.known_texts().await?;
+            let repeated = tokio::task::spawn_blocking(move || material::repeated(&texts, &known)).await;
+            let repeated =
+                repeated.map_err(|error| OcError::internal(format!("comparing a dream has failed: {error}")))?;
+            let mut repeated = repeated.into_iter();
+            written.retain(|written| matches!(written, Written::Forecast(_)) || repeated.next() == Some(false));
+        }
+        written.truncate(most as usize);
+        Ok(written)
     }
 }
 
@@ -298,11 +330,11 @@ fn unless_too_often(away: u32, error: Error) -> Result<Went, Error> {
 }
 
 /// What can be a memory at all.
-fn fit(written: Written) -> Option<Written> {
+fn fit(written: Written, prompt: &str, clean: impl Fn(&str) -> String) -> Option<Written> {
     match written {
         Written::Memory { text, from, outside } => {
-            let text = valid::memory(&text).ok()?;
-            Some(Written::Memory { text, from, outside })
+            let text = valid::memory(&clean(&text)).ok()?;
+            (!is_an_example(prompt, &text)).then_some(Written::Memory { text, from, outside })
         }
         forecast @ Written::Forecast(_) => Some(forecast),
     }

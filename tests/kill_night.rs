@@ -49,7 +49,7 @@ const PARTS: [(&str, &str, &str, u32); 15] = [
     ("contents", LEAVES, "", 1),
     ("notes", LEAVES, "", 1),
     ("pairs", "INSERT ON decisions", "(SELECT COUNT(*) FROM decisions WHERE question = 'relation') =", SAME),
-    // Nothing of this server dreams yet, so this is the end of the night. What a dream leaves is in `tests/dreams.rs`.
+    // The end of the night. What a dream leaves when it is cut off is in `tests/dreams.rs`.
     ("dreams", "UPDATE OF ended_at ON nights", "NEW.job = 'dreams' AND 1 +", 1),
 ];
 const LEAVES: &str = "UPDATE OF job ON nights";

@@ -81,7 +81,7 @@ impl Word {
 }
 
 /// What a run was for, or another short text, made ready to be compared.
-pub(super) struct Aim {
+pub(crate) struct Aim {
     /// All words as the index compares them.
     whole: String,
     /// The words that say what it is about, once each.
@@ -89,7 +89,7 @@ pub(super) struct Aim {
 }
 
 impl Aim {
-    pub(super) fn of(text: &str) -> Self {
+    pub(crate) fn of(text: &str) -> Self {
         static COMMONS: LazyLock<HashSet<&str>> = LazyLock::new(|| COMMON.split_whitespace().collect());
         let chars: Vec<char> = text.chars().collect();
         let words = words_at(&chars);
@@ -119,8 +119,18 @@ impl Aim {
         self.shared_with(other).is_some()
     }
 
+    /// It is about nothing that could be compared.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.telling.is_empty()
+    }
+
+    /// Whether any of its words is in the other one too, in whatever form.
+    pub(crate) fn has_word_of(&self, other: &Self) -> bool {
+        self.telling.iter().any(|word| other.telling.iter().any(|of| word.is_like(of)))
+    }
+
     /// Which part of the words of the longer one is in the other one too. Nothing if that is less than half.
-    pub(super) fn shared_with(&self, other: &Self) -> Option<f32> {
+    pub(crate) fn shared_with(&self, other: &Self) -> Option<f32> {
         let (longer, shorter) = if self.telling.len() >= other.telling.len() { (self, other) } else { (other, self) };
         let (most, fewest) = (longer.telling.len(), shorter.telling.len());
         if fewest * 2 < most || most == 0 {

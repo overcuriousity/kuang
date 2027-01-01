@@ -77,7 +77,17 @@ pub fn decider(settings: &Settings, language: Pool, data: &std::path::Path, stor
 
 /// Saves a memory as a dream does that was made from these.
 pub async fn dream(t: &TestStore, text: &str, from: &[i64], now: time::OffsetDateTime) -> i64 {
-    t.store.add_first_recipes(now).await.unwrap();
+    dream_in(&t.store, &t.pool, text, from, now).await
+}
+
+pub async fn dream_in(
+    store: &Store,
+    pool: &sqlx::SqlitePool,
+    text: &str,
+    from: &[i64],
+    now: time::OffsetDateTime,
+) -> i64 {
+    store.add_first_recipes(now).await.unwrap();
     let new = NewMemory {
         content: text.to_owned(),
         source: Source::Dream,
@@ -86,15 +96,15 @@ pub async fn dream(t: &TestStore, text: &str, from: &[i64], now: time::OffsetDat
         quote: None,
         asked: None,
     };
-    let Saved::New(memory) = t.store.add_memory(new, now).await.unwrap() else { panic!("{text}") };
+    let Saved::New(memory) = store.add_memory(new, now).await.unwrap() else { panic!("{text}") };
     let sql = "INSERT INTO dreams (recipe_id, night, status, created_at) VALUES (1, ?1, 'done', ?2)";
-    let dream = sqlx::query(sql).bind(now.date().to_string()).bind(now).execute(&t.pool).await.unwrap();
+    let dream = sqlx::query(sql).bind(now.date().to_string()).bind(now).execute(pool).await.unwrap();
     let dream = dream.last_insert_rowid();
     let sql = "INSERT INTO dreamt (dream_id, kind, item) VALUES (?, 'memory', ?)";
-    sqlx::query(sql).bind(dream).bind(memory.id).execute(&t.pool).await.unwrap();
+    sqlx::query(sql).bind(dream).bind(memory.id).execute(pool).await.unwrap();
     for from in from {
         let sql = "INSERT INTO dreamt_from (dream_id, memory_id) VALUES (?, ?)";
-        sqlx::query(sql).bind(dream).bind(from).execute(&t.pool).await.unwrap();
+        sqlx::query(sql).bind(dream).bind(from).execute(pool).await.unwrap();
     }
     memory.id
 }

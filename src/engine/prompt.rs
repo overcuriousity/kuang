@@ -6,6 +6,7 @@ use std::path::Path;
 use time::OffsetDateTime;
 
 use crate::config::Checks;
+use crate::dream::recipes::FORMAT;
 use crate::error::Error;
 use crate::store::memories::Memory;
 use crate::store::skills::{Rate, Skill};
@@ -72,6 +73,10 @@ pub struct Prompts {
     pub revise: String,
     /// For the job that makes test cases of confirmed runs. The whole system prompt.
     pub case: String,
+    /// For dreams that connect distant memories. What stands below the line of `FORMAT` is the form of the answer.
+    pub dream_association: String,
+    /// The same for those that find the rule behind similar ones.
+    pub dream_schema: String,
     /// By the tool whose calls they are for.
     translations: Vec<(&'static str, String)>,
     seeds: Vec<(&'static str, String)>,
@@ -114,6 +119,11 @@ impl Prompts {
         let task_rewrite = read(&dir.join("task_rewrite.txt"), include_str!("../../prompts/task_rewrite.txt"))?;
         let revise = read(&dir.join("revise.txt"), include_str!("../../prompts/revise.txt"))?;
         let case = read(&dir.join("case.txt"), include_str!("../../prompts/case.txt"))?;
+        let dream = |name: &str, built_in: &str| {
+            template(&dir.join("dream").join(name), built_in, &[(FORMAT, "the form of the answer begins")])
+        };
+        let dream_association = dream("association.txt", include_str!("../../prompts/dream/association.txt"))?;
+        let dream_schema = dream("schema.txt", include_str!("../../prompts/dream/schema.txt"))?;
 
         let places = [
             (ARGUMENTS, "the arguments of the tool belong"),
@@ -137,7 +147,21 @@ impl Prompts {
                 Ok((*language, text))
             })
             .collect::<Result<_, Error>>()?;
-        Ok(Self { base, worker, compaction, harvest, merge, draft, task_rewrite, revise, case, translations, seeds })
+        Ok(Self {
+            base,
+            worker,
+            compaction,
+            harvest,
+            merge,
+            draft,
+            task_rewrite,
+            revise,
+            case,
+            dream_association,
+            dream_schema,
+            translations,
+            seeds,
+        })
     }
 
     pub fn system(
@@ -284,6 +308,9 @@ impl MemoryList {
     /// In the line of each memory.
     pub(super) const BEFORE: &str = "\n- ";
 
+    /// Before a dream. The heading says to use all of this as facts, and nobody has said this one.
+    const GUESS: &str = "Your own guess, NOT said by the user: ";
+
     /// `memories` are active. Nothing when there are none.
     pub fn new(memories: &[Memory]) -> Option<Self> {
         if memories.is_empty() {
@@ -307,7 +334,8 @@ impl MemoryList {
     /// With the line break before it. It is one line, so that it cannot pass for a part of the prompt, and whole,
     /// because the start alone can say something else.
     pub(crate) fn line(memory: &Memory) -> String {
-        format!("{}{}", Self::BEFORE, without_headings(&without_marks(&readable(&memory.content))))
+        let guess = if memory.is_dream() { Self::GUESS } else { "" };
+        format!("{}{guess}{}", Self::BEFORE, without_headings(&without_marks(&readable(&memory.content))))
     }
 }
 

@@ -32,12 +32,13 @@ const STATES: [(&str, &str, Option<MemoryState>); 5] = [
     ("all", "All", None),
 ];
 /// Those that something makes by now.
-const SOURCES: [(&str, Source); 5] = [
+const SOURCES: [(&str, Source); 6] = [
     ("owner", Source::Owner),
     ("chat", Source::Chat),
     ("worker", Source::Worker),
     ("harvest", Source::Harvest),
     ("merge", Source::Merge),
+    ("dream", Source::Dream),
 ];
 
 pub fn routes() -> Router<AppState> {
@@ -137,6 +138,8 @@ struct View {
     found_in: Option<(String, String)>,
     /// The number of that one, and where it stands.
     replaced_by: Option<(i64, String)>,
+    /// The number of each memory that a dream was made from, and where it stands.
+    dreamt_from: Vec<(i64, String)>,
     /// The number, where it stands, the text and the owner's words of each.
     instead_of: Vec<(i64, String, Html, Option<Html>)>,
     merge: Option<MergedInto>,
@@ -170,7 +173,7 @@ struct MessageView {
 impl View {
     /// `is_off`: memory is, so it can only be looked at and taken away.
     fn new(detail: MemoryDetail, timezone: &str, is_off: bool) -> Self {
-        let MemoryDetail { memory, found_in, instead_of, merge, is_retired, is_unused } = detail;
+        let MemoryDetail { memory, found_in, instead_of, dreamt_from, merge, is_retired, is_unused } = detail;
         let Memory { id, content, state, source, stated, outside, replaced_by, run_id, quote, created_at } = memory;
         let is_active = state == MemoryState::Active;
         Self {
@@ -178,6 +181,7 @@ impl View {
             text: visible(&content),
             state: (!is_active).then(|| match (is_unused, is_retired) {
                 (true, _) => "Retired, because nothing has used it for half a year",
+                (_, true) if source == Source::Dream => "Retired, because it or what it was made from did harm",
                 (_, true) => "Retired, because it did harm",
                 _ => state_name(state),
             }),
@@ -189,6 +193,7 @@ impl View {
             quote: quote.map(|quote| if quote == content { Quote::Same } else { Quote::Words(visible(&quote)) }),
             found_in: found_in.map(|found| (place_in(found.thread, found.run), found.thread_name)),
             replaced_by: replaced_by.map(|by| (by, place_of(by))),
+            dreamt_from: dreamt_from.into_iter().map(|source| (source, place_of(source))).collect(),
             instead_of: instead_of
                 .into_iter()
                 .map(|gone| (gone.id, place_of(gone.id), visible(&gone.content), gone.quote.as_deref().map(visible)))
