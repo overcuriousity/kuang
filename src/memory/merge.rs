@@ -5,6 +5,7 @@
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -80,7 +81,8 @@ impl Merges {
         let MergeParts { store, embedder, .. } = &self.parts;
         let Some((memory, tried)) = store.next_to_compare(embedder.model(), now).await? else { return Ok(None) };
         let vectors = store.vectors(Indexed::Memory, embedder.model()).await?;
-        let nearest = |of| nearest(of, &vectors, embedder.merge_similarity());
+        let apart = store.dreams_with_sources().await?;
+        let nearest = |of| nearest(of, &vectors, &apart, embedder.merge_similarity());
         // It has changed since, and what has changed it wakes the librarian.
         if vectors.iter().all(|(item, _)| *item != memory) {
             return Ok(None);
@@ -210,6 +212,8 @@ impl Comparing<'_> {
         let relation = match judged.decided.answer.as_str() {
             FIRST_SAYS_ALL => Relation::FirstSaysAll,
             SECOND_SAYS_ALL => Relation::SecondSaysAll,
+            // One of them goes whatever the sentence says.
+            BOTH_NEEDED if both[0].is_dream() != both[1].is_dream() => Relation::FirstSaysAll,
             BOTH_NEEDED => match self.sentence(facts, both, tried).await? {
                 Ok(text) => text.map_or(Relation::Different, Relation::BothNeeded),
                 Err(Failure { error, sentence, .. }) => {
@@ -284,10 +288,12 @@ pub(super) fn in_order(older: Memory, newer: Memory) -> [Memory; 2] {
 }
 
 /// The one of the others that is most similar to it, and the older of two that are equally so. Nothing if none is similar
-/// enough.
-fn nearest(of: i64, vectors: &[(i64, Vec<f32>)], least: f32) -> Option<i64> {
+/// enough. Those that are `apart` are not to be compared, the lower number first.
+fn nearest(of: i64, vectors: &[(i64, Vec<f32>)], apart: &HashSet<(i64, i64)>, least: f32) -> Option<i64> {
     let (_, own) = vectors.iter().find(|(item, _)| *item == of)?;
-    let others = vectors.iter().filter(|(item, vector)| *item != of && vector.len() == own.len());
+    let others = vectors.iter().filter(|(item, vector)| {
+        *item != of && vector.len() == own.len() && !apart.contains(&(of.min(*item), of.max(*item)))
+    });
     let similar = others.map(|(item, vector)| (*item, similarity(own, vector))).filter(|(_, near)| *near >= least);
     let order =
         |(a, near_a): &(i64, f32), (b, near_b): &(i64, f32)| -> Ordering { near_a.total_cmp(near_b).then(b.cmp(a)) };

@@ -261,6 +261,44 @@ async fn at_night_too_the_later_one_of_a_contradiction_stays() {
 }
 
 #[tokio::test]
+async fn a_dream_is_compared_with_all_that_is_near_but_what_it_was_made_from() {
+    for by_meaning in [true, false] {
+        let b = bench(by_meaning).await;
+        let (a, _) = (b.add("Ada mends clocks", 0.0).await, b.add("Ada mends clocks often", 25.0).await);
+        let one = support::dream(&b.t, "Ada mends clocks gladly", &[a], NOW).await;
+        let other = support::dream(&b.t, "Ada mends clocks quietly", &[a], NOW).await;
+        for (dream, angle) in [(one, 10.0_f32), (other, 15.0)] {
+            let vector = [angle.to_radians().cos(), angle.to_radians().sin()];
+            b.t.store.set_vector(Indexed::Memory, dream, MODEL, &vector).await.unwrap();
+        }
+        b.night(NOW).await;
+        let mut asked = b.asked();
+        asked.sort();
+        let all = [
+            ["Ada mends clocks", "Ada mends clocks often"],
+            ["Ada mends clocks gladly", "Ada mends clocks quietly"],
+            ["Ada mends clocks often", "Ada mends clocks gladly"],
+            ["Ada mends clocks often", "Ada mends clocks quietly"],
+        ];
+        assert_eq!(asked, pairs(&all), "{by_meaning}");
+    }
+}
+
+#[tokio::test]
+async fn at_night_a_dream_goes_and_what_no_dream_has_written_stays() {
+    for answer in ["contradict", "first_says_all", "second_says_all", "both_needed"] {
+        let b = bench(true).await;
+        b.server.follow_with(move |_| (std::time::Duration::ZERO, Reply::Text(relation(answer))));
+        let known = b.add("Ada mends clocks", 0.0).await;
+        let dream = support::dream(&b.t, "Ada mends no clocks", &[], NOW + DAY).await;
+        b.t.store.set_vector(Indexed::Memory, dream, MODEL, &[1.0, 0.0]).await.unwrap();
+        b.night(NOW).await;
+        assert_eq!((b.state(known).await, b.state(dream).await), (MemoryState::Active, MemoryState::Replaced));
+        assert_eq!(b.server.requests().len(), 1, "no sentence is asked for");
+    }
+}
+
+#[tokio::test]
 async fn without_vectors_the_words_say_what_is_near() {
     let b = bench(false).await;
     for text in [

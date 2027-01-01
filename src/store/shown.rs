@@ -363,7 +363,9 @@ pub(super) async fn uncleared_among(db: &mut SqliteConnection, memories: &[i64])
            SELECT m.id AS "id!", m.content FROM memories m
            WHERE m.outside AND m.id IN (
              SELECT o.memory FROM origin o JOIN memories source ON source.id = o.item
-             WHERE source.outside AND source.source <> 'merge')
+             WHERE source.outside AND source.source <> 'merge' AND NOT (source.source = 'dream' AND EXISTS (
+               SELECT 1 FROM changed made JOIN changes c ON c.id = made.change_id
+               WHERE made.kind = 'memory' AND made.item = source.id AND made.before IS NULL AND c.what = 'merged')))
            ORDER BY m.id"#,
         memories
     );

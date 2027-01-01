@@ -26,6 +26,7 @@ use kuang::llm::{DecisionClient, Pool};
 use kuang::memory::librarian::{Job, LeftWaiting};
 use kuang::state::AppState;
 use kuang::store::Store;
+use kuang::store::memories::{Added as Saved, NewMemory, Source};
 use kuang::store::{Added, NewFile, NewMessage, NewTask, Role, StepKind, StepStatus, TaskMode, ToolCall};
 use kuang::tools::redact::Redactor;
 use oc_kit::config::OcConfig;
@@ -72,6 +73,30 @@ pub fn decider(settings: &Settings, language: Pool, data: &std::path::Path, stor
     let client = settings.decision.as_ref().map(DecisionClient::new).transpose().unwrap().map(Arc::new);
     let redactor = Redactor::new([path::KEY.to_owned()]);
     Arc::new(Decider::new(client, language, data, settings, store.clone(), redactor).unwrap())
+}
+
+/// Saves a memory as a dream does that was made from these.
+pub async fn dream(t: &TestStore, text: &str, from: &[i64], now: time::OffsetDateTime) -> i64 {
+    t.store.add_first_recipes(now).await.unwrap();
+    let new = NewMemory {
+        content: text.to_owned(),
+        source: Source::Dream,
+        stated: false,
+        outside: false,
+        quote: None,
+        asked: None,
+    };
+    let Saved::New(memory) = t.store.add_memory(new, now).await.unwrap() else { panic!("{text}") };
+    let sql = "INSERT INTO dreams (recipe_id, night, status, created_at) VALUES (1, ?1, 'done', ?2)";
+    let dream = sqlx::query(sql).bind(now.date().to_string()).bind(now).execute(&t.pool).await.unwrap();
+    let dream = dream.last_insert_rowid();
+    let sql = "INSERT INTO dreamt (dream_id, kind, item) VALUES (?, 'memory', ?)";
+    sqlx::query(sql).bind(dream).bind(memory.id).execute(&t.pool).await.unwrap();
+    for from in from {
+        let sql = "INSERT INTO dreamt_from (dream_id, memory_id) VALUES (?, ?)";
+        sqlx::query(sql).bind(dream).bind(from).execute(&t.pool).await.unwrap();
+    }
+    memory.id
 }
 
 /// Puts a memory back into the state that it had before the owner's approval in databases from before an update.

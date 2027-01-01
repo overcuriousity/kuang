@@ -15,7 +15,7 @@ use super::decisions::{self, About, Judged};
 use super::harvests::again_at;
 use super::index::{Indexed, drop_words, set_words};
 use super::pairs::set_asked;
-use super::{Store, origins, purged, runs, shown};
+use super::{Store, lineage, origins, purged, runs, shown};
 use crate::error::Error;
 use crate::memory::valid::{purged_sameness, sameness};
 
@@ -303,6 +303,9 @@ impl Store {
     /// Of two that contradict each other, the one stays that the owner has stated, and otherwise the one that was said
     /// later, whenever Kuang has read it. False if that one is from outside, nothing has cleared it, and the other one is not like that: then a page
     /// could take from the owner what they have said.
+    ///
+    /// A dream is a guess, so one that is beside what no dream has written goes, whatever is said of the two. What is made of
+    /// two dreams is one too.
     pub async fn merge(
         &self,
         first: i64,
@@ -323,6 +326,14 @@ impl Store {
         };
         let items = match relation {
             _ if first == second => return Ok(false),
+            Relation::Different => return Ok(false),
+            _ if one.is_dream() != other.is_dream() => {
+                if one.is_dream() {
+                    into(&other, &one)?
+                } else {
+                    into(&one, &other)?
+                }
+            }
             Relation::FirstSaysAll => into(&one, &other)?,
             Relation::SecondSaysAll => into(&other, &one)?,
             Relation::Contradict => {
@@ -341,7 +352,7 @@ impl Store {
                 let stated = one.stated && other.stated;
                 let new = NewMemory {
                     content: text.clone(),
-                    source: Source::Merge,
+                    source: if one.is_dream() { Source::Dream } else { Source::Merge },
                     stated,
                     outside: one.outside || other.outside,
                     quote: None,
@@ -350,11 +361,14 @@ impl Store {
                 let state = MemoryState::Active;
                 let said = said_at(&mut tx, one.id).await?.max(said_at(&mut tx, other.id).await?);
                 let id = insert(&mut tx, &new, state, said, now).await?;
+                if one.is_dream() {
+                    lineage::merge_dreams(&mut tx, [one.id, other.id], id).await?;
+                }
                 let standing = Standing { state, stated, replaced_by: None };
                 let added = Changed { kind: Kind::Memory, item: id, before: None, after: written(standing)? };
                 vec![replaced(&one, id)?, replaced(&other, id)?, added]
             }
-            _ => return Ok(false),
+            Relation::BothNeeded(_) => return Ok(false),
         };
         let change = NewChange { what: What::Merged, by: Source::Merge, run: None, undoes: None, now };
         let change = record(&mut tx, change, &items).await?;
@@ -580,6 +594,11 @@ impl Store {
 }
 
 impl Memory {
+    /// Nobody has said it: Kuang has made it of other memories.
+    pub fn is_dream(&self) -> bool {
+        self.source == Source::Dream
+    }
+
     fn standing(&self) -> Standing {
         Standing { state: self.state, stated: self.stated, replaced_by: self.replaced_by }
     }
@@ -631,8 +650,12 @@ pub(super) async fn add(
     let mut same = same_as(db, &new.content).await?;
     // Or nobody could correct the case of a word.
     same.retain(|memory| old.as_ref().is_none_or(|old| old.id != memory.id || memory.content == new.content));
-    let of = |state: MemoryState| same.iter().find(|memory| memory.state == state);
-    if let Some(known) = of(MemoryState::Active) {
+    // It gives way to what the owner says, which would otherwise still be shown as a guess. That a model repeats it says nothing.
+    let gives_way = |memory: &Memory| {
+        memory.state == MemoryState::Waiting
+            || memory.is_dream() && memory.state == MemoryState::Active && (new.stated || by == Source::Owner)
+    };
+    if let Some(known) = same.iter().find(|memory| memory.state == MemoryState::Active && !gives_way(memory)) {
         let mut items = Vec::new();
         if let Some(old) = old.filter(|old| old.id != known.id) {
             items.push(replaced(&old, known.id)?);
@@ -651,14 +674,14 @@ pub(super) async fn add(
     }
     // What was replaced too: it was edited or merged away.
     if new.source.is_automatic()
-        && let Some(gone) = same.iter().find(|memory| memory.state != MemoryState::Waiting)
+        && let Some(gone) = same.iter().find(|memory| !gives_way(memory))
         && !(is_of_owner && hear_again(db, gone, said).await?)
     {
         return Ok(Added::Known(gone.clone()));
     }
 
     let id = insert(db, &new, state, said, now).await?;
-    let mut give_way: Vec<&Memory> = same.iter().filter(|memory| memory.state == MemoryState::Waiting).collect();
+    let mut give_way: Vec<&Memory> = same.iter().filter(|memory| gives_way(memory)).collect();
     if let Some(old) = &old
         && give_way.iter().all(|memory| memory.id != old.id)
     {
@@ -681,13 +704,14 @@ async fn said_in(db: &mut SqliteConnection, run: Option<i64>, now: OffsetDateTim
 }
 
 /// When the owner has last said it, or one that it stands for since a merge. Those are only looked at here, so that
-/// undoing the merge needs to take nothing back. What may come from a page says nothing for another one.
+/// undoing the merge needs to take nothing back. What may come from a page says nothing for another one, nor does a dream, which
+/// the owner has never said.
 async fn said_at(db: &mut SqliteConnection, id: i64) -> Result<OffsetDateTime, Error> {
     let said = sqlx::query!(
         r#"WITH RECURSIVE says(id) AS (
-             SELECT ?
+             SELECT ?1
              UNION SELECT m.id FROM says s JOIN memories m ON m.replaced_by = s.id
-             WHERE EXISTS (SELECT 1 FROM changes WHERE what = 'merged' AND NOT contradiction
+             WHERE (m.source <> 'dream' OR (SELECT source FROM memories WHERE id = ?1) = 'dream') AND EXISTS (SELECT 1 FROM changes WHERE what = 'merged' AND NOT contradiction
                  AND id = (SELECT MAX(change_id) FROM changed WHERE kind = 'memory' AND item = m.id)))
            SELECT m.id AS "id!: i64", COALESCE(m.said_at, m.created_at) AS "said!: OffsetDateTime"
            FROM says s JOIN memories m ON m.id = s.id"#,
