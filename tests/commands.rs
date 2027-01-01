@@ -502,7 +502,18 @@ async fn a_guest_is_told_of_the_commands_that_a_guest_can_use() {
         names(say(&f, "/commands").await),
         [
             &everyone[..],
-            &["/allow", "/deny", "/tasks", "/workers", "/set", "/memory", "/rebuild-index", "/restart", "/commands"]
+            &[
+                "/allow",
+                "/deny",
+                "/tasks",
+                "/workers",
+                "/set",
+                "/memory",
+                "/loops",
+                "/rebuild-index",
+                "/restart",
+                "/commands"
+            ]
         ]
         .concat()
     );
@@ -517,6 +528,8 @@ async fn a_guest_is_told_of_the_commands_that_a_guest_can_use() {
         "/allow 1",
         "/allow",
         "/deny nonsense",
+        "/loops",
+        "/loops now",
     ] {
         assert_eq!(of_guest(text).await, OWNER_ONLY, "{text}");
     }
@@ -566,4 +579,19 @@ async fn stop_ends_only_the_run_under_way() {
     assert_eq!(stopped, "Stopped. One more answer is to come.");
     assert_eq!(f.ended(slow).await.status, RunStatus::Cancelled);
     assert_eq!(f.ended(next).await.status, RunStatus::Done);
+}
+
+#[tokio::test]
+async fn loops_says_what_each_is_for_and_what_has_to_happen_first() {
+    let f = engine().await;
+    let said = say(&f, "/loops").await;
+    for part in [
+        "Memories: Help more often than they mislead.\nNothing measured in the last 28 days.",
+        "Judges: Decide as you would.",
+        "Cases: None yet.",
+        "Night: There was none yet. The next one begins",
+    ] {
+        assert!(said.contains(part), "{said}");
+    }
+    assert!(say(&f, "/loops now").await.contains("on its own"));
 }

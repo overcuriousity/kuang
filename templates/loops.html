@@ -1,0 +1,98 @@
+<div class="kg-page oc-stack">
+  <div class="oc-page-head"><h1 class="oc-text-page">Loops</h1></div>
+  {{ refused }}
+  {%- if let Some(taken) = taken %}
+  <section class="oc-stack" id="taken" aria-labelledby="taken-title">
+    <div class="oc-notice oc-notice--{% if taken.back.is_empty() %}info{% else %}success{% endif %}" role="status">{% if taken.back.is_empty() %}{{ Icon::Info }}{% else %}{{ Icon::Success }}{% endif %}<span class="oc-notice__text" id="taken-title">{{ taken.said }}</span></div>
+    {%- if !taken.back.is_empty() %}
+    <ul class="kg-given" role="list" aria-label="Taken back">
+    {%- for thing in taken.back %}
+      {{ thing }}
+    {%- endfor %}
+    </ul>
+    {%- endif %}
+    {%- if !taken.left.is_empty() %}
+    <h2 class="oc-text-section">Not taken back</h2>
+    <ul class="kg-given" role="list">
+    {%- for thing in taken.left %}
+      {{ thing }}
+    {%- endfor %}
+    </ul>
+    {%- endif %}
+  </section>
+  {%- endif %}
+  <p class="oc-secondary">Kuang measures how its own work goes, and changes by that what it has learned. Values are of the last {{ days }} days.</p>
+  {%- if !on %}
+  <p class="oc-notice oc-notice--info">{{ Icon::Info }}<span class="oc-notice__text">The loops are off. Turn them on in the configuration, under app.evolution.</span></p>
+  {%- endif %}
+  <ul class="kg-tasks" role="list">
+  {%- for one in loops %}
+    <li id="loop-{{ one.view.name }}">
+      <h2 class="oc-text-section">{{ one.view.title }}</h2>
+      <p class="oc-secondary">{{ one.view.goal }}</p>
+      {%- for line in one.view.measured %}
+      <p>{% if loop.first %}{% if let Some(percent) = one.view.percent() %}<strong>{{ percent }}</strong> {% endif %}{% endif %}{{ line }}</p>
+      {%- endfor %}
+      {%- if let Some(last) = one.last %}
+      <p class="kg-text">{{ last.what }} {{ last.why }}</p>
+      <p class="kg-facts oc-secondary">
+        <span>{{ last.at }}</span>
+        {%- if last.undone %}
+        <span>Undone since</span>
+        {%- endif %}
+        {%- if last.outside %}
+        <span>With text from a web page, a file or a command</span>
+        {%- endif %}
+        {%- if let Some((change, place)) = last.change %}
+        <a class="oc-link--data" href="{{ place }}">Change {{ change }}</a>
+        {%- endif %}
+      </p>
+      {%- else %}
+      <p class="oc-secondary">It has changed nothing yet.</p>
+      {%- endif %}
+    </li>
+  {%- endfor %}
+  </ul>
+  <section class="oc-stack" aria-labelledby="judges">
+    <h2 class="oc-text-section" id="judges">How often judges are right</h2>
+    {%- if judges.is_empty() %}
+    <p class="oc-empty">Nothing measured yet. Kuang asks its judges about examples first, once no answer is being written.</p>
+    {%- else %}
+    <div class="kg-table" role="region" aria-label="Judges by question" tabindex="0">
+    <table class="kg-counts">
+      <thead><tr><th scope="col">Question</th><th scope="col">Judge</th><th scope="col">Asked now</th><th scope="col" class="oc-num">Yes, rightly</th><th scope="col" class="oc-num">No, rightly</th><th scope="col" class="oc-num">Answers</th><th scope="col" class="oc-num">Yes from</th></tr></thead>
+      <tbody>
+      {%- for judge in judges %}
+        <tr><th scope="row">{{ judge.label }}</th><td>{{ judge.judge }}</td><td>{% if judge.asked %}Yes{% else %}No{% endif %}</td>
+          {%- for rate in judge.rates() %}<td class="oc-num">{{ rate }}</td>{% endfor %}<td class="oc-num">{{ judge.answers }}</td><td class="oc-num">{{ judge.yes_from() }}</td></tr>
+      {%- endfor %}
+      </tbody>
+    </table>
+    </div>
+    {%- endif %}
+  </section>
+  <section class="oc-stack" id="cases" aria-labelledby="cases-title">
+    <h2 class="oc-text-section" id="cases-title">Test cases</h2>
+    <p>{{ cases }}</p>
+  </section>
+  <section class="oc-stack" id="night" aria-labelledby="night-title">
+    <h2 class="oc-text-section" id="night-title">Night</h2>
+    <p>{{ night }}</p>
+    {%- if !deleted.is_empty() %}
+    <ul>
+    {%- for line in deleted %}
+      <li>{{ line }}</li>
+    {%- endfor %}
+    </ul>
+    {%- endif %}
+  </section>
+  <section class="oc-stack" id="undo" aria-labelledby="undo-title">
+    <h2 class="oc-text-section" id="undo-title">Take back all from one place</h2>
+    <p class="oc-secondary">All memories, skills and texts of tasks that came from it. Each can be brought back from the log.</p>
+    <form class="oc-form" method="post" action="/loops/undo">
+      {{ kind }}
+      <div class="oc-field"><label for="place">Address, path or number</label><input class="oc-input" type="text" id="place" name="place" value="{{ place }}" required></div>
+      <div><button type="submit" class="oc-btn">Take back</button></div>
+    </form>
+  </section>
+</div>

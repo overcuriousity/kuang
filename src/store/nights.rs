@@ -27,9 +27,23 @@ impl Store {
 
     pub(crate) async fn night_at(&self, day: &str, job: &str) -> Result<(), Error> {
         sqlx::query!(
-            "INSERT INTO nights (day, job) VALUES (?, ?) ON CONFLICT (day) DO UPDATE SET job = excluded.job",
+            "INSERT INTO nights (day, job, done) VALUES (?, ?, '{}') ON CONFLICT (day) DO UPDATE SET job = excluded.job",
             day,
             job
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Adds to what the night has done of this part, which the owner is shown.
+    pub(crate) async fn note_night(&self, day: &str, part: &str, count: u64) -> Result<(), Error> {
+        let (path, count) = (format!("$.{part}"), i64::try_from(count).unwrap_or(i64::MAX));
+        sqlx::query!(
+            "UPDATE nights SET done = json_set(COALESCE(done, '{}'), ?1, COALESCE(json_extract(done, ?1), 0) + ?2) WHERE day = ?3",
+            path,
+            count,
+            day
         )
         .execute(&self.pool)
         .await?;

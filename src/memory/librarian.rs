@@ -28,6 +28,7 @@ use crate::evolution::loops::judges::{AFTER_START, Judges, JudgesParts};
 use crate::evolution::loops::memories::{Memories, Sources};
 use crate::evolution::loops::skills::{Skills, SkillsParts};
 use crate::evolution::loops::tasks::{Tasks, TasksParts};
+use crate::evolution::loops::telling::{Telling, TellingParts};
 use crate::evolution::night::{Housekeeping, HousekeepingParts};
 use crate::evolution::verdicts::{VerdictParts, Verdicts};
 use crate::llm::LlmError;
@@ -281,6 +282,16 @@ pub(crate) fn jobs(parts: &ServiceParts) -> Vec<Box<dyn AnyJob>> {
             decider: parts.decider.clone(),
             prompt: parts.prompts.draft.clone(),
             redactor: parts.redactor.clone(),
+        })));
+    }
+    // After the loops, so that it has what they have just done.
+    if settings.evolution.enabled {
+        jobs.push(boxed(Telling::new(TellingParts {
+            store: store.clone(),
+            owner: settings.owner.trim().to_owned(),
+            engine: parts.engine.clone(),
+            night: settings.evolution.night,
+            timezone: settings.timezone.clone(),
         })));
     }
     // Last, so that nothing goes that one of the others was still about to take up.

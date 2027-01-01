@@ -15,6 +15,7 @@ pub mod judges;
 pub mod memories;
 pub mod skills;
 pub mod tasks;
+pub mod telling;
 
 /// The runs of the last request that failed while its model was away. Only in memory, because after a restart it may fail
 /// once more.

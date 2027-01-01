@@ -478,3 +478,16 @@ async fn a_revision_says_that_a_loop_has_written_it() {
     sqlx::query("UPDATE skill_versions SET source = 'owner'").execute(&a.st.pool).await.unwrap();
     assert_eq!(at(&a, &token, "/skills").await[0]["source"], "owner");
 }
+
+#[tokio::test]
+async fn loops_are_for_the_owner_and_all_from_one_run_can_be_taken_back() {
+    let (a, _server, token) = api_app().await;
+    let list = at(&a, &token, "/loops").await;
+    let names: Vec<&str> = list["loops"].as_array().unwrap().iter().map(|one| one["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["memories", "sources", "skills", "tasks", "judges"]);
+    assert_eq!((&list["loops"][0]["value"], &list["cases"]["count"]), (&Value::Null, &json!(0)));
+    let path = "/loops/undo";
+    let (status, why) = refused(&a, &token, "POST", path, Some(json!({"page": "https://a.example/"}))).await;
+    assert_eq!(status, 422);
+    assert!(why.contains("No run has read"), "{why}");
+}

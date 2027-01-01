@@ -17,6 +17,7 @@ pub enum Command {
     Workers(String),
     Set(String),
     Memory(String),
+    Loops(String),
     RebuildIndex(String),
     Restart(String),
     Commands,
@@ -40,7 +41,7 @@ pub enum TaskAction {
 }
 
 /// For the owner, and for a guest if there is something in it for one.
-const LIST: [(&str, Option<&str>); 15] = {
+const LIST: [(&str, Option<&str>); 16] = {
     const fn same(line: &str) -> (&str, Option<&str>) {
         (line, Some(line))
     }
@@ -69,6 +70,7 @@ const LIST: [(&str, Option<&str>); 15] = {
             Some("/set: show the language that /new greets in; /set language de changes it"),
         ),
         ("/memory: say how many memories and skills there are and whether search by meaning works", None),
+        ("/loops: show what Kuang measures of its own work and what it has changed by that", None),
         ("/rebuild-index: make the search index of memories, skills and messages again", None),
         ("/restart: restart the server", None),
         same("/commands: show this list"),
@@ -102,6 +104,7 @@ pub fn parse(text: &str) -> Input {
         "workers" => return Input::Command(Command::Workers(rest.to_owned())),
         "set" => return Input::Command(Command::Set(rest.to_owned())),
         "memory" => return Input::Command(Command::Memory(rest.to_owned())),
+        "loops" => return Input::Command(Command::Loops(rest.to_owned())),
         "rebuild-index" => return Input::Command(Command::RebuildIndex(rest.to_owned())),
         "restart" => return Input::Command(Command::Restart(rest.to_owned())),
         "new" => Command::New,

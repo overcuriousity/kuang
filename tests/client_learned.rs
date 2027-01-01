@@ -522,3 +522,14 @@ async fn the_messengers_are_listed_with_what_the_owner_can_do() {
     assert!(s.client.fails(&["connections"]).await.contains("do not have access"));
     assert!(!s.client.says(&["status"]).await.contains("Matrix"));
 }
+
+#[tokio::test]
+async fn loops_are_shown_as_text_and_as_json() {
+    let s = setup().await;
+    let said = s.client.says(&["loops"]).await;
+    for part in ["memories: Help more often than they mislead.", "Cases: 0, sealed: 0", "Last night: none"] {
+        assert!(said.contains(part), "{said}");
+    }
+    let answer: Value = serde_json::from_str(&s.client.says(&["loops", "--json"]).await).unwrap();
+    assert_eq!((answer["loops"].as_array().unwrap().len(), &answer["on"]), (5, &json!(true)));
+}

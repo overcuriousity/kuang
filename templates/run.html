@@ -1,3 +1,13 @@
+{%- macro entries(given) %}
+    <ul class="kg-given" role="list">
+    {%- for (id, text, place, said) in given.memories %}
+      <li class="kg-item"><a class="oc-link--data" href="{{ place }}">Memory {{ id }}</a><span class="kg-text">{{ text }}</span>{% for one in said %}<span class="oc-secondary">{{ one }}</span>{% endfor %}</li>
+    {%- endfor %}
+    {%- for (name, version, said) in given.skills %}
+      <li class="kg-item"><a class="oc-link--data" href="/skills/{{ name }}">Skill {{ name }}</a><span class="oc-secondary">Version {{ version }}</span>{% for one in said %}<span class="oc-secondary">{{ one }}</span>{% endfor %}</li>
+    {%- endfor %}
+    </ul>
+{%- endmacro -%}
 <div class="kg-page oc-stack">
   <div class="oc-page-head"><h1 class="oc-text-page">Run {{ id }}</h1></div>
   {%- if let Some(text) = objective %}
@@ -7,17 +17,31 @@
   {%- if let Some(text) = error %}
   <p class="oc-notice oc-notice--danger">{{ Icon::Danger }}<span class="oc-notice__text">{{ text }}</span></p>
   {%- endif %}
-  {%- if let Some(given) = given %}
-  <details id="given"><summary>What it was given: {{ given.count }}</summary>
+  {%- if !verdicts.is_empty() %}
+  <section id="verdicts" aria-labelledby="verdicts-title">
+    <h2 class="oc-label" id="verdicts-title">Each word on how it went, the one that counts first</h2>
     <ul class="kg-given" role="list">
-    {%- for (id, text, place, state) in given.memories %}
-      <li class="kg-item"><a class="oc-link--data" href="{{ place }}">Memory {{ id }}</a><span class="kg-text">{{ text }}</span>{% if let Some(state) = state %}<span class="oc-secondary">{{ state }}</span>{% endif %}</li>
-    {%- endfor %}
-    {%- for (name, version) in given.skills %}
-      <li class="kg-item"><a class="oc-link--data" href="/skills/{{ name }}">Skill {{ name }}</a><span class="oc-secondary">Version {{ version }}</span></li>
+    {%- for verdict in verdicts %}
+      <li>{{ verdict }}</li>
     {%- endfor %}
     </ul>
+  </section>
+  {%- endif %}
+  {%- if let Some(given) = given %}
+  <details id="given"><summary>What it was given: {{ given.count }}</summary>
+    {%- call entries(given) %}{% endcall %}
   </details>
+  {%- endif %}
+  {%- if let Some(given) = withheld %}
+  <details id="withheld"><summary>Left out by chance: {{ given.count }}</summary>
+    {%- call entries(given) %}{% endcall %}
+  </details>
+  {%- endif %}
+  {%- if can_take_back %}
+  <form method="post" action="/loops/undo">
+    <input type="hidden" name="kind" value="run"><input type="hidden" name="place" value="{{ id }}">
+    <button type="submit" class="oc-btn">Take back what came from this run</button>
+  </form>
   {%- endif %}
   {%- if is_emptied %}
   <p class="oc-empty">This run ended more than 90 days ago, so what it did step by step was deleted.</p>

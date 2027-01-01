@@ -1,0 +1,71 @@
+{
+  "db_name": "SQLite",
+  "query": "WITH seen(version, withheld) AS (\n                 SELECT version_id, withheld FROM shown WHERE run_id = ?1 AND kind = 'skill'\n                 UNION ALL\n                 SELECT version_id, FALSE FROM skill_reads WHERE run_id = ?1\n                   AND version_id NOT IN (SELECT version_id FROM shown WHERE run_id = ?1 AND kind = 'skill'))\n               SELECT s.name AS \"name!\", v.version AS \"version!: u32\", v.outside AS \"outside!: bool\",\n                      n.withheld AS \"withheld!: bool\",\n                      EXISTS (SELECT 1 FROM skill_reads WHERE run_id = ?1 AND version_id = v.id) AS \"read!: bool\",\n                      EXISTS (SELECT 1 FROM effects WHERE run_id = ?1 AND kind = 'skill' AND item = v.id AND misled)\n                        AS \"misled!: bool\"\n               FROM seen n JOIN skill_versions v ON v.id = n.version JOIN skills s ON s.id = v.skill_id\n               WHERE s.purged_at IS NULL ORDER BY s.name, v.version",
+  "describe": {
+    "columns": [
+      {
+        "name": "name!",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "skills",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "name": "version!: u32",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "skill_versions",
+            "name": "version"
+          }
+        }
+      },
+      {
+        "name": "outside!: bool",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "skill_versions",
+            "name": "outside"
+          }
+        }
+      },
+      {
+        "name": "withheld!: bool",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "read!: bool",
+        "ordinal": 4,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "misled!: bool",
+        "ordinal": 5,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "3abffea4b7e89826a65f40f2025b12353fd21b78658c307c7d3b8ee2f4d332a4"
+}

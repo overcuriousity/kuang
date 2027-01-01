@@ -3,6 +3,7 @@
 
 mod connections;
 mod learned;
+mod loops;
 mod types;
 
 use std::sync::Arc;
@@ -94,6 +95,7 @@ pub fn router() -> Router<AppState> {
         .routes(routes!(night))
         .routes(routes!(openapi))
         .merge(learned::routes())
+        .merge(loops::routes())
         .merge(connections::routes())
         .fallback(unknown)
         .layer(rate_limit(PER_MINUTE, BURST));

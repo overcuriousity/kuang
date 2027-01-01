@@ -79,6 +79,16 @@ impl Window {
         (from != to).then_some(Self { from, to })
     }
 
+    /// When the night that it is now ends. Nothing by day.
+    pub(crate) fn end_if_in(self, now: OffsetDateTime, timezone: &str) -> Option<OffsetDateTime> {
+        self.last(now, timezone).map(|(night, _)| night.to).filter(|end| now < *end)
+    }
+
+    /// When the next night begins.
+    pub(crate) fn next(self, now: OffsetDateTime, timezone: &str) -> Option<OffsetDateTime> {
+        self.last(now, timezone).map(|(_, next)| next)
+    }
+
     /// The last night that has begun, and when the next one begins.
     ///
     /// Where the clocks go forward in the night, it can be over before it has begun. Then it is made up.
@@ -164,6 +174,27 @@ impl Part {
 
     fn next(self) -> Option<Self> {
         Self::ALL.into_iter().skip_while(|part| *part != self).nth(1)
+    }
+}
+
+/// The name of a part of the night for people. A newer server may have others.
+pub(crate) fn in_words(name: &str) -> &str {
+    match name {
+        "questions" => "Questions given up",
+        "runs" => "Runs whose steps were deleted",
+        "checks" => "Runs whose checks were deleted",
+        "stale" => "Memories retired because nothing used them",
+        "memories" => "Memories deleted for good",
+        "skills" => "Skills deleted for good",
+        "tasks" => "Tasks deleted for good",
+        "sent" => "Sent messages deleted",
+        "received" => "Received messages deleted",
+        "files" => "Files deleted from conversations",
+        "inbox" => "Copies deleted from the inbox",
+        "contents" => "Contents of files deleted",
+        "notes" => "Notes of workers deleted",
+        "pairs" => "Pairs of memories compared",
+        other => other,
     }
 }
 
@@ -484,6 +515,7 @@ impl Job for Housekeeping {
             nights.note(part, 0);
             if let Some(done) = self.go_on(&day, part, now).await? {
                 nights.note(part, done);
+                store.note_night(&day, part.name(), done).await?;
                 continue;
             }
             match part.next() {

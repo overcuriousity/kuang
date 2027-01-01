@@ -150,7 +150,7 @@ impl View {
         buttons.sort_by_key(|(_, name)| *name == "Wrong");
         Self {
             id: check.id,
-            label: label(check.question),
+            label: check.question.label(),
             question: asks(check.question),
             state: state(check.answer),
             created: shown(check.created_at, timezone, "%Y-%m-%d %H:%M"),
@@ -170,19 +170,6 @@ impl View {
 }
 
 /// The question in short, for headings and lists.
-pub(super) fn label(question: Question) -> &'static str {
-    match question {
-        Question::ClaimedWorker => "Claims a start of a worker",
-        Question::ClaimedTask => "Claims a change of a task",
-        Question::ClaimedLookup => "Claims a lookup",
-        Question::ClaimedChange => "Claims a written file or a command",
-        Question::ClaimedFile => "Claims a sent file",
-        Question::EmptyPromise => "Promises something for now",
-        Question::Objective => "Objective of a worker",
-        Question::Answered => "Does what was asked",
-        Question::FollowUp => "What you wrote next",
-    }
-}
 
 fn asks(question: Question) -> &'static str {
     match question {
@@ -277,7 +264,7 @@ fn counted(counts: &[CheckCount]) -> Vec<Count> {
         let marked = answers.iter().filter(|count| known(count)).map(|count| count.marked).sum::<u32>();
         let part = |part: u32, all: u32| if all == 0 { "–".to_owned() } else { format!("{part} of {all}") };
         (!answers.is_empty()).then(|| Count {
-            question: label(question),
+            question: question.label(),
             checks: sum(|count| count.checks),
             found: sum(|count| if count.answer.is_flagged() { count.checks } else { 0 }),
             blocked: sum(|count| if count.answer == CheckAnswer::Blocked { count.checks } else { 0 }),
@@ -297,10 +284,10 @@ fn decision(model: DecisionModel) -> Facts {
         "Not active: its answers are only saved beside those of the language model."
     };
     let with = model.thresholds.iter().filter_map(|(question, threshold)| {
-        threshold.map(|threshold| format!("{} ({})", label(*question), percent(threshold)))
+        threshold.map(|threshold| format!("{} ({})", question.label(), percent(threshold)))
     });
     let without = model.thresholds.iter().filter(|(_, threshold)| threshold.is_none());
-    let (with, without) = (with.collect::<Vec<_>>(), without.map(|(question, _)| label(*question)).collect::<Vec<_>>());
+    let (with, without) = (with.collect::<Vec<_>>(), without.map(|(question, _)| question.label()).collect::<Vec<_>>());
     let mut rows = vec![Fact::new("Decision model", model.model.clone()), Fact::new("State", state)];
     if !with.is_empty() {
         rows.push(Fact::new("Threshold", with.join(", ")));
@@ -354,7 +341,7 @@ async fn page(st: &AppState, ctx: &Ctx, asked: Asked, refused: Html) -> Result<P
     let (marked, changes, done) = Default::default();
     let asked = Asked { marked, changes, done, before: written(before), ..asked };
     let page_from = |before: String| Asked { before, ..asked.clone() }.address();
-    let named = |question: Question| (question.to_string(), label(question).to_owned());
+    let named = |question: Question| (question.to_string(), question.label().to_owned());
     let questions = std::iter::once((String::new(), "All".to_owned())).chain(Question::CHECKS.map(named));
     let kinds = KINDS.iter().map(|(name, text, _)| ((*name).to_owned(), (*text).to_owned()));
     let settings = &st.settings.checks;

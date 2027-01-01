@@ -25,6 +25,7 @@ mod missed;
 mod nights;
 pub mod origins;
 mod outbox;
+pub mod overview;
 mod pairs;
 mod purged;
 mod reactions;
@@ -36,6 +37,7 @@ pub mod shown;
 pub mod skills;
 mod sources;
 mod tasks;
+mod telling;
 mod texts;
 mod threads;
 mod turns;
@@ -148,4 +150,9 @@ impl Store {
     async fn write(&self) -> Result<Transaction<'static, Sqlite>, Error> {
         Ok(self.pool.begin_with("BEGIN IMMEDIATE").await?)
     }
+}
+
+/// `1 run`, `2 runs`
+pub(crate) fn counted(count: u32, what: &str) -> String {
+    format!("{count} {what}{}", if count == 1 { "" } else { "s" })
 }

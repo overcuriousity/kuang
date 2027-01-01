@@ -1,0 +1,28 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT COUNT(*) AS \"all!: u32\", COALESCE(SUM(r.verdict = 'met' AND e.relied AND NOT e.misled), 0) AS \"well!: u32\"\n               FROM runs r INDEXED BY runs_judged CROSS JOIN effects e ON e.run_id = r.id\n               WHERE r.verdict IN ('met','not_met') AND julianday(r.ended_at) >= julianday(?) AND r.kind <> 'nightly'\n                 AND e.kind = 'memory' AND (e.relied OR e.misled) AND NOT EXISTS (SELECT 1 FROM doubtful_runs WHERE id = r.id)\n                 AND NOT EXISTS (SELECT 1 FROM doubtful_effects WHERE kind = e.kind AND item = e.item AND run_id = e.run_id)",
+  "describe": {
+    "columns": [
+      {
+        "name": "all!: u32",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "well!: u32",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "1382cd6e3c141a80949e418e1f5e6bef7d42ce2d1340df87b9f34ffc40f18bdf"
+}

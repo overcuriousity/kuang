@@ -354,6 +354,31 @@ async fn a_quotation_is_looked_for_among_the_messages_of_a_day() {
 }
 
 #[tokio::test]
+async fn a_message_about_the_loops_is_no_answer_that_the_next_one_follows() {
+    let j = judged().await;
+    let run = j.write("A blue one?").await;
+    j.answer(run, "Here it is.").await;
+    let told = j.write("x").await;
+    j.answer(told, "I have changed this.").await;
+    // As `Store::tell_acts` leaves it.
+    sqlx::query("UPDATE messages SET hidden = 1 WHERE run_id = ? AND role = 'user'")
+        .bind(told)
+        .execute(&j.f.store.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE runs SET kind = 'notice' WHERE id = ?").bind(told).execute(&j.f.store.pool).await.unwrap();
+    sqlx::query("INSERT INTO told_acts (run_id, last_act, created_at) VALUES (?, 0, '2026-01-01T00:00:00Z')")
+        .bind(told)
+        .execute(&j.f.store.pool)
+        .await
+        .unwrap();
+    j.write("No, not that one.").await;
+    j.say("follow_up", "corrects");
+    j.follow().await;
+    assert_eq!((j.verdict(run).await, j.verdict(told).await), (Verdict::NotMet, Verdict::Unknown));
+}
+
+#[tokio::test]
 async fn a_message_after_a_day_follows_nothing() {
     for (hours, is_asked) in [(23, true), (25, false)] {
         let j = judged().await;

@@ -267,6 +267,23 @@ impl CheckAnswer {
     }
 }
 
+impl Question {
+    /// A few words for the owner.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ClaimedWorker => "Claims a start of a worker",
+            Self::ClaimedTask => "Claims a change of a task",
+            Self::ClaimedLookup => "Claims a lookup",
+            Self::ClaimedChange => "Claims a written file or a command",
+            Self::ClaimedFile => "Claims a sent file",
+            Self::EmptyPromise => "Promises something for now",
+            Self::Objective => "Objective of a worker",
+            Self::Answered => "Does what was asked",
+            Self::FollowUp => "What you wrote next",
+        }
+    }
+}
+
 impl fmt::Display for Question {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())

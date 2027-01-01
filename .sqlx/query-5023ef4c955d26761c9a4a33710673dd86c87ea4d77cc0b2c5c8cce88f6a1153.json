@@ -1,0 +1,28 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT COUNT(*) AS \"all!: u32\", COALESCE(SUM(sealed), 0) AS \"sealed!: u32\" FROM cases WHERE state = 'active'",
+  "describe": {
+    "columns": [
+      {
+        "name": "all!: u32",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "sealed!: u32",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "5023ef4c955d26761c9a4a33710673dd86c87ea4d77cc0b2c5c8cce88f6a1153"
+}

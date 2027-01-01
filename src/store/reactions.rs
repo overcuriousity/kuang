@@ -5,6 +5,7 @@ use time::OffsetDateTime;
 
 use super::outbox::ParcelKind;
 use super::received::answered;
+use super::telling::is_telling;
 use super::{Received, Store, Verdict, collect, verdicts};
 use crate::channels::{Arrived, ChannelName, Reaction};
 use crate::error::Error;
@@ -99,6 +100,9 @@ async fn react(db: &mut SqliteConnection, reacted: &Reacted<'_>) -> Result<(), E
     };
     // Without a thumb that has come or gone, what the owner has said in another way stands.
     let Some(run) = run else { return Ok(()) };
+    if is_telling(db, run).await? {
+        return Ok(());
+    }
     let newest = sqlx::query_scalar!(
         r#"SELECT up AS "up: bool" FROM thumbs WHERE run_id = ? ORDER BY received_id DESC LIMIT 1"#,
         run

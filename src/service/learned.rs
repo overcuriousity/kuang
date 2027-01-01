@@ -12,6 +12,7 @@ use crate::store::harvests::Unread;
 use crate::store::index::{IndexStatus, MessageFilter};
 use crate::store::memories::{Added, FoundIn, Learned, Memory, MemoryFilter, MemoryState, NewMemory, Source};
 use crate::store::origins::{self, Origin, TakenBack};
+use crate::store::overview::Traces;
 use crate::store::shown::Given;
 use crate::store::skills::{AddedVersion, NewVersion, Reader, Skill, SkillFilter, SkillVersion, VersionState};
 use crate::store::{Moved, Strictness, Task, text_before};
@@ -301,6 +302,12 @@ impl Service {
         };
         let change = self.parts.store.changed_after(Kind::Memory, memory.id, before).await?;
         Ok(SavedMemory { memory, is_known, instead_of: None, change })
+    }
+
+    /// What a run has made of what it could be given, and every word on how it went.
+    pub async fn traces_of(&self, user: &User, run: i64) -> Result<Traces, Error> {
+        self.check_owner(user)?;
+        self.parts.store.traces_of(run).await
     }
 
     /// Takes back all that came from a page, a file or a run, and nothing else, and says what had to stay. What is taken back

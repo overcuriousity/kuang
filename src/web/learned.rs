@@ -98,7 +98,7 @@ fn address(area: Area) -> &'static str {
 }
 
 /// Where a change stands, with those before it below.
-fn place_of(area: Area, change: i64) -> String {
+pub(super) fn place_of(area: Area, change: i64) -> String {
     format!("{}?changes={change}#change-{change}", address(area))
 }
 

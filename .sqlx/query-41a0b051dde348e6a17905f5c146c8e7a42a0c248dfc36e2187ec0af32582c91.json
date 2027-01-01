@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT id AS \"id!\", run_id, role = 'user' AS \"is_user!: bool\", tool_calls IS NULL AS \"is_text!: bool\",\n                  created_at AS \"created_at: OffsetDateTime\"\n           FROM messages INDEXED BY messages_spoken WHERE thread_id = ? AND run_id < ? AND NOT hidden AND role <> 'tool'\n           ORDER BY run_id DESC, id DESC",
+  "query": "SELECT id AS \"id!\", run_id, role = 'user' AS \"is_user!: bool\", tool_calls IS NULL AS \"is_text!: bool\",\n                  created_at AS \"created_at: OffsetDateTime\"\n           FROM messages INDEXED BY messages_spoken WHERE thread_id = ? AND run_id < ? AND NOT hidden AND role <> 'tool'\n             AND NOT EXISTS (SELECT 1 FROM told_acts WHERE run_id = messages.run_id)\n           ORDER BY run_id DESC, id DESC",
   "describe": {
     "columns": [
       {
@@ -60,5 +60,5 @@
       false
     ]
   },
-  "hash": "1eeea72544a41d24881151c2ac9a24ddf11b1e508ec42d525237a21207ab574c"
+  "hash": "41a0b051dde348e6a17905f5c146c8e7a42a0c248dfc36e2187ec0af32582c91"
 }

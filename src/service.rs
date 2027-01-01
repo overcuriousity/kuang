@@ -2,6 +2,7 @@
 
 pub mod channels;
 pub mod learned;
+pub mod loops;
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -30,6 +31,7 @@ use crate::llm::transcribe::Transcriber;
 use crate::llm::{NamedBackend, Pool};
 use crate::memory::embed::Embedder;
 use crate::memory::librarian::{self, Librarian, LibrarianParts};
+use crate::store::counted;
 use crate::store::index::IndexStatus;
 use crate::store::{
     Answer, Asker, Check, CheckAnswer, CheckCount, CheckFilter, Flag, Found, KeptFile, Known, Message, NOTHING_TO_STOP,
@@ -888,6 +890,13 @@ impl Service {
                 }
                 self.memory_command().await?
             }
+            Command::Loops(rest) => {
+                self.check_owner(user)?;
+                if !rest.is_empty() {
+                    return Err(unprocessable(commands::alone("loops")));
+                }
+                self.loops_command(user).await?
+            }
             Command::RebuildIndex(rest) => {
                 self.check_owner(user)?;
                 if !rest.is_empty() {
@@ -1068,10 +1077,6 @@ fn message(content: String, hidden: bool, outside: bool) -> NewMessage {
 }
 
 /// `1 skill`, `2 skills`
-fn counted(count: u32, what: &str) -> String {
-    format!("{count} {what}{}", if count == 1 { "" } else { "s" })
-}
-
 /// `a`, `one of a or b`, `one of a, b or c`
 fn one_of(names: &[&str]) -> String {
     match names {

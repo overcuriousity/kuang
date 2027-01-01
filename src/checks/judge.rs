@@ -160,6 +160,16 @@ impl Judges {
         Ok(Some(DecisionModel { model: model.clone(), active: *active, thresholds }))
     }
 
+    /// The model whose word counts about this question now, if there is one. `language` are those that are asked for it.
+    pub(crate) async fn asked_now(&self, question: Question, language: &Pool) -> Option<String> {
+        if let Some(Decision { model, active: true, .. }) = &self.decision
+            && !goes_to_the_other(&self.store, model, language, question.as_str(), self.wording(question)).await
+        {
+            return Some(model.clone());
+        }
+        (!language.is_empty()).then(|| language.primary().model.clone())
+    }
+
     /// As [`Wordings::hash`].
     pub(crate) fn wording(&self, question: Question) -> &str {
         self.wordings.hash(question)

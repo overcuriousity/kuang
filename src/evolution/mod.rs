@@ -11,4 +11,5 @@ pub mod night;
 pub mod odds;
 pub mod rules;
 mod sweep;
+pub(crate) mod told;
 pub mod verdicts;

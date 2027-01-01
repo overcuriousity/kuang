@@ -364,6 +364,21 @@ impl Decider {
         Asker { backends, redactor: &self.redactor, too_long: "The evidence is too long for the judge." }
     }
 
+    /// As [`super::Judges::asked_now`]. Nobody if all are wrong about it too often.
+    pub(crate) async fn asked_now(&self, matter: Matter) -> Option<String> {
+        if let Some(Decision { model, active: true, .. }) = &self.decision
+            && !self.is_poor(model, matter).await
+        {
+            return Some(model.clone());
+        }
+        for BackendConfig { model, .. } in self.language.configs() {
+            if !self.is_poor(model, matter).await {
+                return Some(model.clone());
+            }
+        }
+        None
+    }
+
     /// Whether anybody can be asked about it who is not wrong about it too often.
     pub(crate) async fn can_say(&self, matter: Matter) -> bool {
         let decides = match &self.decision {

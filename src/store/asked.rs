@@ -8,6 +8,7 @@ use time::{Duration, OffsetDateTime, UtcOffset};
 use super::harvests::again_at;
 use super::messages::{self, final_answer};
 use super::received::bare;
+use super::telling::is_telling;
 use super::{
     Conversation, NewCheck, Question, Role, Run, RunKind, RunStatus, Store, VerdictSource, checks, decisions, runs,
     verdicts,
@@ -367,6 +368,9 @@ async fn followed(db: &mut SqliteConnection, message: &Following) -> Result<Foll
     };
     let Some(run) = run else { return Ok(Followed::Nobody) };
     let run = runs::find(db, run).await?.ok_or(Error::Impossible)?;
+    if is_telling(db, run.id).await? {
+        return Ok(Followed::Nobody);
+    }
     if !run.status.has_ended() {
         return Ok(Followed::NotYet);
     }
@@ -391,6 +395,7 @@ async fn last_answered(db: &mut SqliteConnection, message: &Following) -> Result
         r#"SELECT id AS "id!", run_id, role = 'user' AS "is_user!: bool", tool_calls IS NULL AS "is_text!: bool",
                   created_at AS "created_at: OffsetDateTime"
            FROM messages INDEXED BY messages_spoken WHERE thread_id = ? AND run_id < ? AND NOT hidden AND role <> 'tool'
+             AND NOT EXISTS (SELECT 1 FROM told_acts WHERE run_id = messages.run_id)
            ORDER BY run_id DESC, id DESC"#,
         message.thread,
         message.run

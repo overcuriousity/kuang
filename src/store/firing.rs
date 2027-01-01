@@ -462,7 +462,29 @@ pub(super) async fn tell(
     text: String,
     now: OffsetDateTime,
 ) -> Result<Changes, Error> {
-    let thread = task.thread_id;
+    let lead = format!("[TASK {}] The system tells the user:", task.id);
+    write_notice(db, task.thread_id, task.outside, lead, text, now).await
+}
+
+/// Gives the chat a notice that has nothing from outside in it. `lead` says to the model what it is.
+pub(super) async fn notice(
+    db: &mut SqliteConnection,
+    thread: i64,
+    lead: &str,
+    text: String,
+    now: OffsetDateTime,
+) -> Result<Changes, Error> {
+    write_notice(db, thread, false, lead.to_owned(), text, now).await
+}
+
+async fn write_notice(
+    db: &mut SqliteConnection,
+    thread: i64,
+    outside: bool,
+    lead: String,
+    text: String,
+    now: OffsetDateTime,
+) -> Result<Changes, Error> {
     // The model reads it too, in the conversation.
     let text = without_headings(&text);
     let run = sqlx::query_as!(
@@ -475,7 +497,7 @@ pub(super) async fn tell(
                      rounds AS "rounds: u32", tokens AS "tokens: u64", active_ms AS "active_ms: u64",
                      created_at AS "created_at: OffsetDateTime", ended_at AS "ended_at: OffsetDateTime""#,
         thread,
-        task.outside,
+        outside,
         now
     )
     .fetch_one(&mut *db)
@@ -486,10 +508,10 @@ pub(super) async fn tell(
         tool_calls: Vec::new(),
         call_id: None,
         hidden,
-        outside: task.outside,
+        outside,
     };
     // Some models take no answer without a message before it, and a conversation is only cut at one.
-    let lead = message(Role::User, format!("[TASK {}] The system tells the user:", task.id), true);
+    let lead = message(Role::User, lead, true);
     insert(db, thread, run.id, &lead, run.outside, now).await?;
     let told = message(Role::Assistant, text.clone(), false);
     let message = insert(db, thread, run.id, &told, run.outside, now).await?;
