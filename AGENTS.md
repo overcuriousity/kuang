@@ -234,6 +234,43 @@ The drafts (`src/memory/draft.rs`):
 
 A wording in `prompts/` and the tests of what is made of its answers belong together. The answer of a small model that only repeats an example is dropped, and for that the code reads the prompt: an example of a fact in `harvest.txt` or `merge.txt` stands in quotation marks, and one of a skill in `draft.txt` is JSON on one line. What the arguments of `append_memory`, `recall` and `skill` have to look like is said in `src/tools/defs.rs`, and when to use them in the sections `memory` and `skills` of `base.txt`. Neither repeats the other, so read both before you change one.
 
+## Loops
+
+Kuang measures how its work went, and loops change by that what it has learned. Nothing in them waits for the owner. What each loop does is under "The librarian"; this says who may write what, where something new goes, and what it must not forget.
+
+Each of these has one writer:
+
+| What | Written by |
+|---|---|
+| `verdicts`, `runs.verdict`, `runs.verdict_source` | `src/store/verdicts.rs`, which `judge_run` and everything else with a verdict goes through. Each source replaces only its own word, and the highest one counts |
+| `decisions`, `effects` | the transaction that saves an answer. It counts the try in `asked_runs` too (`count_try`), so an answer and the note that it is there are never apart |
+| `asked_runs`, `to_weigh` | triggers add a row; besides them, `pair_follow_ups` adds the follow-ups, a check what it has asked itself, and the loop of judges what a newly measured judge has said. The job that has dealt with one closes it in the transaction of what came of it. Only `look_back` and the night give up what is open |
+| a state of a memory, skill or version, the steps in `stricter`, the values in `thresholds`, and what a judge or a loop does to a task | `record`, which writes `changes` and `changed`. A loop calls it through `acts::save`, and `acts` is written by nothing else. What the owner, a chat or a worker does to a task is in `src/store/tasks.rs` and not in the log |
+| `judge_rates`, `observations` | the loop of judges, in `src/store/judges.rs` |
+| `cases`, `case_works` | `Store::end_case`; the trigger `cases_unconfirmed` drops one |
+| `shown`, with what was left out | `Store::look_up`, once for each run |
+| `told_acts` | `Store::tell_acts`, with the message itself |
+| `readings` | `Toolbox::noted`, before the run goes on |
+| `taken_back`, `unlearned_runs` | `Store::undo_from` |
+| `nights`, and whatever deletes for good | the housekeeping |
+
+A model only answers a question. Code counts, compares and acts, and no model is asked for a number.
+
+Where something new goes:
+
+- **A judge**, which is another question: about a run that has ended, a `Topic` in `src/store/asked.rs`, a trigger that adds it, and a job that implements `Asks`. About something that is to be saved or changed, a `Matter` with its outcome without an answer. Both need a wording and examples in `evals/`, by which the loop of judges measures who answers.
+- **A loop**: a job in `src/evolution/loops/`, a `Loop`, an `Act` for each thing that it does, its sentence in `told.rs`, its goal and value in `Service::loops`, and a trigger that fills `to_weigh`. If it changes something of a new kind, that is a `Kind` with a standing that `record` can put back.
+- **A rule**: a `Rule` or a value in `src/evolution/rules.rs`, and nowhere else. `line_seen` moves its line by how often the judges are right.
+- **A kill**: each new transaction is a place in `tests/kill_loops.rs`, or in `kill_memory.rs` if it changes what is learned, and what must never be half there goes into the list of that file.
+
+What has to be looked at:
+
+- `doubtful_runs` and `doubtful_effects`, by whatever acts on a verdict or on an answer about a memory or skill.
+- `unlearned_runs`, by whatever makes something new of a run: a memory, a skill, a case, another text of a task. Where `said` is not set, the owner's own words in the run can still be learned from, so the harvest looks only at those where it is.
+- `taken_back`, by `origins::check_learnable`, in the transaction that saves something for a run. A check before a judge is asked only saves the question.
+- `needed` in `src/store/keeping.rs`, by whatever reads the steps or the evidence of a run that can be older than 90 days, and by whatever can bring back something that is judged by such runs. What is not in there is deleted at night.
+- `NOT withheld`, by whatever reads `shown` for what a prompt had, and `told_acts`, by whatever takes a message of Kuang for an answer.
+
 ## Checks
 
 A check is a step of the run whose answer it is about, made after the answer and before the run ends (`src/engine/check.rs`). So a restart and the limits treat it like any other step. A stop during the check of a chat answer ends the run as `done`, because the answer is there (`Store::stop_run`). It never fails a run, and `Store::end_check` saves the answers, the verdict and the one correction of a run in one transaction. `tests/kill_checks.rs` kills the server around it.

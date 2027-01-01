@@ -65,7 +65,7 @@ Kuang keeps what will still be true later, in the same database as everything el
 - **Skills**: how something is done, step by step. Kuang saves them in the chat, and writes one by itself after work with at least three tool calls that was confirmed, by a check of a worker, by a judge who finds that an answer did what you had asked for, by your next message or by your `/good`. The list of skills that the model is given counts all of these as confirmed. A judge says first whether such work can come up again and whether there is a skill for it already.
 - **Your earlier messages** can be searched, by you and by Kuang.
 
-The pages Memories and Skills, linked from the chat, show all of it. You can add, edit and delete there, and take back each of the last changes with Undo. What you delete is no longer used, but stays in the database.
+The pages Memories and Skills, linked from the chat, show all of it. You can add, edit and delete there, and take back each of the last changes with Undo. What you delete is no longer used, and can be brought back for 30 days.
 
 Both are used at once, also a new version of a skill that you wrote. When Kuang wants to save one after it has read a web page, a file or the output of a command, a judge is asked first whether the text has ordered it, and then it is not saved. Without an answer it is saved, and its page says that it may come from such a text. A judge is then asked again in the background, also about what is from before the update, and takes it out of use if the text has ordered it. The log says "by a judge", and you can undo it. The judge is asked even if Kuang quotes you, because your words can be about something else. Kuang follows a skill step by step, so look at those that it has written. [SECURITY.md](SECURITY.md) says what can go wrong there, and how to be asked before anything is saved.
 
@@ -121,16 +121,28 @@ The Checks page, linked from the chat, lists what the judge has said. Mark there
 
 ### Learning from how it went
 
-By these verdicts Kuang changes what it has learned: it takes a memory out of use that harms or that nothing has used in six months that count, revises a skill that fails, and gives a task that misses its aim another text or pauses it. To see whether something helps, it now and then leaves a memory or a skill out of a prompt. Each change is in the log and can be undone.
+By these verdicts Kuang changes what it has learned, without asking you. Each change is in a log with its reason, and can be undone; a memory that is out of use comes back for 30 days.
 
-```toml
-[app.evolution]
-enabled = false   # stops all of it; what was changed so far stays
-```
+- **A memory** goes out of use if it harms more often than it helps, or if nothing has used it for six months.
+- **A skill** that keeps failing goes back to an earlier version, or is revised. If that does not help, it is suspended until there is a new version.
+- **A task** of a worker that misses its aim three times in a row goes on, gets another text or is paused, and its chat is told.
+- **The judges** are measured too. One that is wrong too often about a question is no longer asked it.
+
+To see whether something helps, Kuang now and then leaves a memory or a skill out of a prompt. What you have undone is not done again for the same reason.
 
 The Loops page, `/loops` and `kuang loops` show what is measured, what was changed last and why. When something was changed, Kuang says so at most once a day, in the chat you used last. On the page you can also take back all that came from one web page, file or run.
 
-Each night a judge also looks at the memories that are near to each other, by their meaning or, without `[app.memory.embeddings]`, by their words, and Kuang makes one of two that say the same. It asks about 50 pairs a night, the nearest first, and about each pair once. `merge = false` in `[app.memory]` stops that. Of two that contradict each other, such as two places where you live, the one stays that you have stated yourself, and otherwise the one that you have said later, also when Kuang has read that conversation first. If you say again what has lost, it is a new memory. What may come from a web page, a file or a command never takes the place of what does not. The log says so, and undoing it there brings the other one back. A memory that you have stated yourself is not retired for being unused, nor is one that has taken the place of such a memory, or that you have brought back. A month counts if you have sent at least 20 messages in it with memories in the prompt.
+```toml
+[app.evolution]
+enabled = false   # stops all of this; what was changed so far stays, and what is too old is still deleted
+```
+
+Two things happen to memories at night:
+
+- **Near to each other**: a judge looks at up to 50 pairs, by their meaning or, without `[app.memory.embeddings]`, by their words, and at each pair once. Kuang makes one of two that say the same. `merge = false` in `[app.memory]` stops that.
+- **Unused**: a memory is retired when no prompt had it and Kuang has not looked it up for six months. A month counts if you have sent at least 20 messages in it with memories in the prompt. This does not happen to one that you have stated yourself or brought back, nor to one that has taken the place of such a memory.
+
+Of two memories that contradict each other, such as two places where you live, the one stays that you have stated yourself, and otherwise the one that you have said later, also when Kuang has read that conversation first. What may come from a web page, a file or a command never takes the place of what does not. Undoing it in the log brings the other one back. If you say again what has lost, it is a new memory.
 
 ### A decision model
 
@@ -186,7 +198,15 @@ base = ["local"]
 
 ## What is kept, and for how long
 
-Once in each night, from 01:00 to 06:00 by `app.timezone` or as `[app.evolution] night` says, Kuang deletes what is too old. If the server was off, it does so once no chat was used for an hour, but the first time of all it waits for a real night, for up to three days. After 30 days without any run or night it leaves one night out, because the clock may be wrong. It gives way to answers and workers. `kuang night` does all of it at once and waits until nothing is due any more, for up to 2 hours.
+Kuang deletes what is too old, and nothing brings it back. After an update from 2026.12 the first night deletes all that is too old by then. **Make a copy of the data directory before you update**, or at the latest before that night, if you want to keep it. For the service:
+
+```sh
+sudo systemctl stop kuang
+sudo cp -a /var/lib/kuang/. /root/kuang-backup
+sudo systemctl start kuang
+```
+
+This is done once in each night, from 01:00 to 06:00 by `app.timezone` or as `[app.evolution] night` says, and gives way to answers and workers. If the server was off, it is done once no chat was used for an hour. Only the first time waits for a real night, for up to three days. After 30 days without any run or night, one night is left out, because the clock may be wrong. `kuang night` does all of it at once, also the first time, and waits until nothing is due any more, for up to 2 hours.
 
 | What | Kept for |
 | --- | --- |
