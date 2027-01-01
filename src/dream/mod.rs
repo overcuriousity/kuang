@@ -26,7 +26,7 @@ use self::forecasts::Said;
 use self::recipes::Recipe;
 use crate::error::Error;
 use crate::evolution::odds::Random;
-use crate::evolution::rules::{DREAM_AWAY, FORECAST_OPEN};
+use crate::evolution::rules::{DREAM_AWAY, FORECAST_OPEN, FORECAST_WEEKLY};
 use crate::llm::Pool;
 use crate::memory::asking::{Answer, Asker, Question, is_an_example};
 use crate::memory::valid;
@@ -349,12 +349,14 @@ impl Dreams {
         }
         if written.iter().any(|written| matches!(written, Written::Forecast(_))) {
             let mut known = self.parts.store.known_forms(now).await?;
-            let mut room = FORECAST_OPEN.saturating_sub(self.parts.store.undecided_forecasts().await?);
+            let (mut open, mut weekly) = self.parts.store.undecided_forecasts().await?;
             written.retain(|written| {
                 let Written::Forecast(form) = written else { return true };
-                let is_new = room > 0 && !known.iter().any(|known| known.is_near(form));
+                let has_room = open < FORECAST_OPEN && (!form.is_weekly() || weekly < FORECAST_WEEKLY);
+                let is_new = has_room && !known.iter().any(|known| known.is_near(form));
                 if is_new {
-                    room -= 1;
+                    open += 1;
+                    weekly += usize::from(form.is_weekly());
                     known.push(form.clone());
                 }
                 is_new

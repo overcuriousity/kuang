@@ -223,9 +223,20 @@ pub const FORECAST_OLDEST: i32 = 180;
 /// worth.
 pub const FORECAST_OPEN: usize = 10;
 
+/// So many of these at most are about one weekday. It takes ten weeks until the first is decided, and the others would wait for
+/// it.
+pub const FORECAST_WEEKLY: usize = 5;
+
 /// So many of its newest checks decide whether one that is kept stays. With 20, every second one that is only somewhat better
 /// than its base rate would be lost within a year (`tests/forecasts.rs`).
 pub const FORECAST_NEWEST: u32 = 30;
+
+/// So many of its newest checks say after each one whether one that is kept has ended...
+pub const FORECAST_ENDING: usize = 12;
+
+/// ...if it is less certain by these alone that it does better than its base rate. Otherwise a weekly one would stay for most of
+/// a year. With a higher line, one that is still true would often be lost (`tests/forecasts.rs`).
+pub const FORECAST_ENDED: f64 = 0.35;
 
 /// How many of its newest checks are looked at after this one, if it is time for that. One that is not kept yet is looked at
 /// after 10 checks, 20, 40 and so on: after each check, more than one in ten without any worth would be kept within a year. One
@@ -254,22 +265,33 @@ pub struct Outlook {
 
 /// What these checks, the oldest first, say of a prediction. Nothing if it is not time to look, or there are too few.
 pub fn outlook(checks: &[Checked], is_kept: bool) -> Option<Outlook> {
+    if is_kept && checks.len() >= FORECAST_ENDING {
+        let certainty = certainty(&checks[checks.len() - FORECAST_ENDING..]);
+        if certainty < FORECAST_ENDED {
+            return Some(Outlook { certainty, is_kept: false, is_dropped: true });
+        }
+    }
     let look = forecast_look(u32::try_from(checks.len()).ok()?, is_kept)?;
-    let newest = &checks[checks.len().saturating_sub(look as usize)..];
-    let hits = f64::from(u32::try_from(newest.iter().filter(|check| check.hit).count()).ok()?);
+    let certainty = certainty(&checks[checks.len().saturating_sub(look as usize)..]);
+    let stays = certainty >= FORECAST_KEPT || is_kept && certainty >= FORECAST_DROPPED;
+    let is_over = checks.len() >= FORECAST_UNDECIDED as usize;
+    Some(Outlook { certainty, is_kept: stays, is_dropped: certainty < FORECAST_DROPPED || !stays && is_over })
+}
+
+/// That a prediction does better than its base rate, by these checks.
+fn certainty(checks: &[Checked]) -> f64 {
+    let count = |all: usize| f64::from(u32::try_from(all).unwrap_or(u32::MAX));
+    let (all, hits) = (count(checks.len()), count(checks.iter().filter(|check| check.hit).count()));
     // The other times of one day are mostly those of the day before, so they count once and not for each.
-    let mean = |of: fn(&Checked) -> f64| newest.iter().map(of).sum::<f64>() / f64::from(look);
+    let mean = |of: fn(&Checked) -> f64| checks.iter().map(of).sum::<f64>() / all;
     let rate = mean(|check| f64::from(check.others_hit) / f64::from(check.others.max(1)));
     let others = mean(|check| f64::from(check.others));
     let base = Counts { good: rate * others, bad: (1.0 - rate) * others };
     // `better` begins with one good and one bad one on each side. For ten checks that is much, and speaks for what seldom
     // happens. To begin with two that went as the others did speaks for what happens most of the time. So both have to say it.
-    let misses = f64::from(look) - hits;
+    let misses = all - hits;
     let as_others = Counts { good: hits + 2.0 * rate - 1.0, bad: misses + 2.0 * (1.0 - rate) - 1.0 };
-    let certainty = better(base, Counts { good: hits, bad: misses }).min(better(base, as_others));
-    let stays = certainty >= FORECAST_KEPT || is_kept && certainty >= FORECAST_DROPPED;
-    let is_over = checks.len() >= FORECAST_UNDECIDED as usize;
-    Some(Outlook { certainty, is_kept: stays, is_dropped: certainty < FORECAST_DROPPED || !stays && is_over })
+    better(base, Counts { good: hits, bad: misses }).min(better(base, as_others))
 }
 
 /// The weakest recipe of a phase is replaced once so many more results of the phase are known than at the last time...

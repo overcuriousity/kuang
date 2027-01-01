@@ -406,7 +406,7 @@ async fn one_that_is_no_longer_true_is_dropped() {
     assert_eq!(b.state(forecast).await, "dropped");
     let last = b.days_of(forecast).await.pop().unwrap().0.parse::<Date>().unwrap();
     let took = last.since(changes).unwrap().get_days();
-    assert!((20..=40).contains(&took), "{took} days");
+    assert!((5..=20).contains(&took), "{took} days");
     // Undone, it is in use again.
     let (change, ..) = b.last_change().await;
     b.t.store.undo(change, datetime!(2026-12-01 01:00 UTC)).await.unwrap();
@@ -427,21 +427,34 @@ fn it_is_looked_at_after_twice_as_many_checks_each_time_and_a_kept_one_after_eac
 const AWAKE: std::ops::Range<i8> = 8..22;
 const YEAR: i64 = 365;
 
+/// In the first hour of this period there is something with this chance, up to this day.
+struct Habit<'a> {
+    form: &'a Form,
+    chance: f64,
+    until: Date,
+}
+
+impl<'a> Habit<'a> {
+    fn for_ever(form: &'a Form, chance: f64) -> Option<Self> {
+        Some(Self { form, chance, until: Date::MAX })
+    }
+}
+
 /// What an owner writes in the 60 days before a prediction and in the year after it. In each waking hour there is something with
-/// this chance, which is another one on each day, in the other hours with the second one, and in the first hour of the habit
-/// with that of the habit.
-fn year_of(seed: &str, each_hour: f64, at_night: f64, habit: Option<(&Form, f64)>) -> Vec<Said> {
+/// this chance, which is another one on each day, and in the other hours with the second one.
+fn year_of(seed: &str, each_hour: f64, at_night: f64, habit: Option<Habit>) -> Vec<Said> {
     let mut random = Random::seeded(seed);
     let mut written = Vec::new();
     for day in days(date(2026, 1, 1), i64::from(FORECAST_DAYS) + YEAR + 1) {
         let busy = 0.4 + 1.2 * random.share();
         for hour in 0..24 {
             let each_hour = if AWAKE.contains(&hour) { each_hour } else { at_night };
-            let is_habit = |(form, _): &(&Form, f64)| {
+            let is_habit = |Habit { form, until, .. }: &&Habit| {
                 hour == form.from.hour()
+                    && day < *until
                     && form.weekdays.iter().any(|name| *name == ALL[day.weekday().to_monday_zero_offset() as usize])
             };
-            let chance = habit.filter(is_habit).map_or(each_hour * busy, |(_, chance)| chance);
+            let chance = habit.as_ref().filter(is_habit).map_or(each_hour * busy, |habit| habit.chance);
             if random.share() < chance {
                 written.push(Said::new(day.at(hour, (random.share() * 60.0) as i8, 0, 0), ""));
             }
@@ -484,7 +497,7 @@ const WEEKDAYS: [(&str, &[&str]); 3] =
     [("weekly", &["tue"]), ("workdays", &["mon", "tue", "wed", "thu", "fri"]), ("daily", &ALL)];
 
 /// For each of these predictions what becomes of it, on all processors.
-fn fates(count: usize, of: impl Fn(usize) -> Option<i64> + Sync) -> Vec<Option<i64>> {
+fn fates<F: Send>(count: usize, of: impl Fn(usize) -> F + Sync) -> Vec<F> {
     let threads = std::thread::available_parallelism().map_or(4, usize::from);
     let of = &of;
     std::thread::scope(|scope| {
@@ -502,7 +515,9 @@ fn few_without_any_worth_are_ever_kept_and_a_true_one_soon_is() {
     const COUNT: usize = 700;
     for (name, weekdays) in WEEKDAYS {
         let mut worthless = Vec::new();
-        for (each_hour, at_night) in [(0.06, 0.0), (0.15, 0.0), (0.1, 0.01), (0.15, 0.01), (0.35, 0.01), (0.6, 0.01)] {
+        for (each_hour, at_night) in
+            [(0.06, 0.0), (0.15, 0.0), (0.06, 0.01), (0.1, 0.01), (0.15, 0.01), (0.35, 0.01), (0.6, 0.01)]
+        {
             let found = fates(COUNT, |one| {
                 let (from, length) = (8 + (one % 11) as i8, 1 + (one % 3) as i8);
                 let form = form(weekdays, hour(from), hour(from + length));
@@ -521,7 +536,7 @@ fn few_without_any_worth_are_ever_kept_and_a_true_one_soon_is() {
                 let form = form(weekdays, hour(from), hour(from + 1));
                 fate(
                     &form,
-                    &year_of(&format!("habit {name} {each_hour} {one}"), each_hour, 0.01, Some((&form, 0.85))),
+                    &year_of(&format!("habit {name} {each_hour} {one}"), each_hour, 0.01, Habit::for_ever(&form, 0.85)),
                     true,
                 )
                 .0
@@ -535,12 +550,83 @@ fn few_without_any_worth_are_ever_kept_and_a_true_one_soon_is() {
     }
 }
 
+/// Of an evening only some hours are used, and what comes after midnight is another day, on which nothing may have been written.
+#[test]
+fn nor_are_those_about_evenings_nights_and_half_days() {
+    const COUNT: usize = 240;
+    for (name, weekdays) in WEEKDAYS {
+        for length in [3, 6, 12] {
+            for (each_hour, at_night) in [(0.06, 0.0), (0.06, 0.01), (0.15, 0.01), (0.35, 0.01)] {
+                let found = fates(COUNT, |one| {
+                    let from = 19 + (one % 3) as i8;
+                    let form = form(weekdays, hour(from), hour((from + length) % 24));
+                    let seed = format!("evening {name} {length} {each_hour} {at_night} {one}");
+                    fate(&form, &year_of(&seed, each_hour, at_night, None), true).0
+                });
+                for from in 19..=21 {
+                    let kept = found.iter().skip(from - 19).step_by(3).flatten().count() as f64 / (COUNT / 3) as f64;
+                    let what =
+                        format!("{name} from {from} for {length} hours, {each_hour} an hour, {at_night} at night");
+                    println!("worth nothing, {what}: {:.1}% kept", kept * 100.0);
+                }
+                let kept = found.iter().flatten().count() as f64 / COUNT as f64;
+                println!("in all, {name}, {length} hours, {each_hour}, {at_night}: {:.1}% kept", kept * 100.0);
+                assert!(kept <= 0.1, "{name}, {length}, {each_hour}, {at_night}: {kept}");
+            }
+        }
+    }
+}
+
+/// With only the newest 30 checks most weekly ones would stay for the rest of the year.
+#[test]
+fn a_habit_that_has_ended_is_soon_expected_no_more_and_one_that_has_not_still_is() {
+    const COUNT: usize = 200;
+    /// After 20 weeks.
+    const ENDS: i64 = 140;
+    let made = date(2026, 1, 1).checked_add(i64::from(FORECAST_DAYS).days()).unwrap();
+    let mut wrong = Vec::new();
+    for (name, weekdays) in WEEKDAYS {
+        for (chance, most_left, most_lost) in [(0.85, 0.15, 0.02), (0.7, 0.15, 0.05)] {
+            let of = |one: usize, until: Date| {
+                let from = 8 + (one % 12) as i8;
+                let form = form(weekdays, hour(from), hour(from + 1));
+                let seed = format!("ends {name} {chance} {one}");
+                fate(&form, &year_of(&seed, 0.15, 0.01, Some(Habit { form: &form, chance, until })), false)
+            };
+            let share = |count: usize, all: usize| count as f64 / all.max(1) as f64;
+            let kept = |found: &[(Option<i64>, Option<i64>)]| -> Vec<Option<i64>> {
+                let in_time = found.iter().filter(|(kept, _)| kept.is_some_and(|after| after <= ENDS));
+                in_time.map(|(_, dropped)| *dropped).collect()
+            };
+            let ended = kept(&fates(COUNT, |one| of(one, made.checked_add(ENDS.days()).unwrap())));
+            let ended: Vec<_> = ended.into_iter().filter(|dropped| dropped.is_none_or(|after| after > ENDS)).collect();
+            let left = share(ended.iter().filter(|dropped| dropped.is_none()).count(), ended.len());
+            let mut after: Vec<i64> = ended.iter().flatten().map(|after| after - ENDS).collect();
+            after.sort_unstable();
+            let all = kept(&fates(COUNT, |one| of(one, Date::MAX)));
+            let lost = share(all.iter().flatten().count(), all.len());
+            println!(
+                "{chance} {name}: {:.1}% of {} left 225 days after the end, half gone after {:?} days; {:.1}% of {} lost in a year",
+                left * 100.0,
+                ended.len(),
+                after.get(after.len() / 2),
+                lost * 100.0,
+                all.len()
+            );
+            wrong.extend(
+                (left > most_left || lost > most_lost).then(|| format!("{name} {chance}: {left} left, {lost} lost")),
+            );
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
 /// The job, asked each hour while messages come, decides as the simulation does.
 #[tokio::test]
 async fn in_a_year_the_job_decides_as_the_simulation() {
     let made = date(2026, 1, 1).checked_add(i64::from(FORECAST_DAYS).days()).unwrap();
     let habit = form(&["tue", "thu"], hour(9), hour(10));
-    let said = year_of("the job", 0.15, 0.01, Some((&habit, 0.8)));
+    let said = year_of("the job", 0.15, 0.01, Habit::for_ever(&habit, 0.8));
     let forms: Vec<Form> = [
         habit,
         form(&["mon", "tue", "wed", "thu", "fri"], hour(8), hour(10)),
@@ -996,6 +1082,62 @@ fn proposed(what: &str, weekday: &str, from: &str, to: &str) -> Value {
     json!({"what": what, "words": words, "weekdays": [weekday], "from": from, "to": to})
 }
 
+fn on(weekdays: &[&str], given: Value) -> Value {
+    let mut given = given;
+    given["weekdays"] = json!(weekdays);
+    given
+}
+
+/// Otherwise it could never be checked, and would only take the place of another one.
+#[tokio::test]
+async fn what_has_nothing_to_be_compared_with_is_not_expected() {
+    let b = bench().await;
+    b.wrote(without_habits("nothing", date(2026, 6, 1), 61, 0.5).into_iter().map(|at| (at, "Hello."))).await;
+    let material = b.material(60, date(2026, 8, 1)).await.unwrap();
+    let is_taken = |weekdays: &[&str], from: &str, to: &str| {
+        let given = on(weekdays, proposed("message", "mon", from, to));
+        !b.phase().read(&answer(&[given]), &material).is_empty()
+    };
+    // The owner is awake for 14 hours.
+    assert!(!is_taken(&ALL, "08:00", "20:00"));
+    assert!(is_taken(&ALL, "08:00", "12:00"));
+    assert!(is_taken(&["mon"], "08:00", "20:00"), "the other weekdays are there");
+}
+
+#[tokio::test]
+async fn at_most_five_of_those_that_are_checked_are_about_one_weekday() {
+    let b = with_daily_invoices().await;
+    let server = ModelServer::start().await;
+    for from in 0..4 {
+        b.expect(form(&["sun"], hour(from), hour(from + 1)), datetime!(2026-08-09 02:00 UTC)).await;
+    }
+    let of = |weekdays: &[&str]| on(weekdays, proposed("topic", "fri", "12:00", "14:00"));
+    let all = [of(&["fri"]), of(&["mon"]), of(&["tue", "wed"])];
+    server.reply(Reply::Text(answer(&all).to_string()));
+    b.night(&server, datetime!(2026-08-10 02:00 UTC)).await;
+    let sql = "SELECT json_extract(form, '$.weekdays') FROM forecasts WHERE id > 4 ORDER BY id";
+    let found: Vec<String> = sqlx::query_scalar(sql).fetch_all(&b.t.pool).await.unwrap();
+    assert_eq!(found, [r#"["fri"]"#, r#"["tue","wed"]"#]);
+}
+
+#[tokio::test]
+async fn the_model_is_told_what_is_expected_and_what_was_dropped_lately() {
+    let b = with_daily_invoices().await;
+    for (at, hour_of_day) in [(1, 8), (2, 10), (3, 12)] {
+        let id =
+            b.expect(form(&["sun"], hour(hour_of_day), hour(hour_of_day + 1)), datetime!(2026-05-01 02:00 UTC)).await;
+        assert_eq!(id, at);
+    }
+    b.run(
+        "UPDATE forecasts SET state = 'dropped', dropped_at = '2026-08-01T00:00:00Z' WHERE id = 2;
+         UPDATE forecasts SET state = 'dropped', dropped_at = '2026-05-20T00:00:00Z' WHERE id = 3",
+    )
+    .await;
+    let text = b.material(30, date(2026, 8, 10)).await.unwrap().text;
+    assert!(text.contains("from 08:00:00 on sun") && text.contains("from 10:00:00 on sun"), "{text}");
+    assert!(!text.contains("from 12:00:00 on sun"), "{text}");
+}
+
 /// Invoices at noon and something else in the morning of each day, for so long that each recipe has enough of it.
 async fn with_daily_invoices() -> Bench {
     let b = bench().await;
@@ -1014,12 +1156,16 @@ async fn what_is_nearly_expected_already_is_not_expected_once_more() {
     let mut night = datetime!(2026-08-10 02:00 UTC);
     for (given, expected) in [
         (proposed("topic", "fri", "12:00", "14:00"), 1),
-        // Half of the shorter one.
+        // Half of the longer one.
         (proposed("topic", "fri", "11:00", "13:00"), 1),
-        (proposed("topic", "fri", "12:00", "20:00"), 1),
-        (proposed("topic", "fri", "10:40", "12:39"), 2),
-        (proposed("topic", "mon", "12:00", "14:00"), 3),
-        (proposed("message", "fri", "12:00", "14:00"), 4),
+        (proposed("topic", "fri", "11:00", "15:00"), 1),
+        (proposed("topic", "fri", "12:00", "20:00"), 2),
+        (proposed("topic", "fri", "10:40", "12:39"), 3),
+        (proposed("topic", "mon", "12:00", "14:00"), 4),
+        (proposed("message", "fri", "12:00", "14:00"), 5),
+        // It shares one day of two, and then two of three.
+        (on(&["mon", "tue"], proposed("topic", "mon", "12:00", "14:00")), 6),
+        (on(&["mon", "tue", "wed"], proposed("topic", "mon", "12:00", "14:00")), 6),
     ] {
         server.reply(Reply::Text(answer(std::slice::from_ref(&given)).to_string()));
         b.night(&server, night).await;
@@ -1033,7 +1179,7 @@ async fn at_most_ten_are_checked_at_once() {
     let b = with_daily_invoices().await;
     let server = ModelServer::start().await;
     for from in 0..9 {
-        b.expect(form(&["sun"], hour(from), hour(from + 1)), datetime!(2026-08-09 02:00 UTC)).await;
+        b.expect(form(&["sat", "sun"], hour(from), hour(from + 1)), datetime!(2026-08-09 02:00 UTC)).await;
     }
     let two = [proposed("topic", "fri", "12:00", "14:00"), proposed("topic", "mon", "12:00", "14:00")];
     server.reply(Reply::Text(answer(&two).to_string()));

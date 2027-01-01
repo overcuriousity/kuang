@@ -8,13 +8,13 @@ use jiff::tz::TimeZone;
 use oc_kit::OcError;
 use serde_json::{Value, json};
 
-use super::forecasts::{Said, name_of, names_of_weekdays, said_since};
+use super::forecasts::{Said, can_be_checked, name_of, names_of_weekdays, said_since};
 use super::recipes::Recipe;
 use super::{Event, Form, Material, Phase, PhaseName, Written};
 use crate::background::when::{clock, local_time};
 use crate::engine::prompt::zoned;
 use crate::error::Error;
-use crate::evolution::rules::FORECAST_OPEN;
+use crate::evolution::rules::{FORECAST_OPEN, FORECAST_WEEKLY};
 use crate::memory::alike::Aim;
 use crate::store::Store;
 
@@ -35,6 +35,7 @@ const CANDIDATES: usize = 300;
 /// A word that a larger part of the messages have is no topic.
 const FREQUENT: usize = 3;
 const MOST_KNOWN: usize = 30;
+const NOT_WEEKLY: &str = "Predict nothing for a single weekday this time.";
 
 pub struct Prediction {
     pub store: Store,
@@ -52,7 +53,7 @@ impl Phase for Prediction {
 
     async fn material(&self, recipe: &Recipe, night: Date) -> Result<Result<Material, String>, Error> {
         // Nothing of an answer could be saved.
-        if self.store.undecided_forecasts().await? >= FORECAST_OPEN {
+        if self.store.undecided_forecasts().await?.0 >= FORECAST_OPEN {
             return Ok(Err(format!("The {FORECAST_OPEN} that are still checked come first.")));
         }
         let (zone, days_back) = (self.zone(), recipe.settings.days_back);
@@ -65,6 +66,7 @@ impl Phase for Prediction {
             // The same for all recipes, so that a night says it once.
             return Ok(Err(format!("That takes messages on at least {FEWEST_DAYS} different days.")));
         }
+        let before = local_time(night, jiff::civil::Time::midnight(), &zone).ok_or(Error::Impossible)?;
         let from = local_time(since, jiff::civil::Time::midnight(), &zone).ok_or(Error::Impossible)?;
         let mut tasks = Hours::default();
         for at in self.store.tasks_by_hand(&self.owner, from).await? {
@@ -73,10 +75,19 @@ impl Phase for Prediction {
                 tasks.add(at.date().weekday(), at.hour());
             }
         }
-        let known = self.store.expected_texts(MOST_KNOWN).await?;
+        let known = self
+            .store
+            .known_forms(before)
+            .await?
+            .into_iter()
+            .take(MOST_KNOWN)
+            .map(|form| form.text)
+            .collect::<Vec<_>>();
+        let has_weekly = self.store.undecided_forecasts().await?.1 < FORECAST_WEEKLY;
         let most = recipe.settings.most;
         let count = move || {
             let text = counted(&said, &days, &tasks, &known, days_back, most);
+            let text = if has_weekly { text } else { format!("{NOT_WEEKLY}\n\n{text}") };
             Material { text, schema: schema(), memories: Vec::new(), texts: Vec::new(), said, outside: false }
         };
         let counted = tokio::task::spawn_blocking(count).await;
@@ -85,7 +96,12 @@ impl Phase for Prediction {
 
     fn read(&self, answer: &Value, material: &Material) -> Vec<Written> {
         let given = answer["predictions"].as_array().into_iter().flatten();
-        given.filter_map(|given| form(given, &material.said, &self.language)).map(Written::Forecast).collect()
+        let Some(night) = material.said.last().and_then(|said| said.at.date().tomorrow().ok()) else {
+            return Vec::new();
+        };
+        let forms = given.filter_map(|given| form(given, &material.said, &self.language));
+        // One that cannot would only take the place of another one until it is given up.
+        forms.filter(|form| can_be_checked(form, &material.said, night, &self.zone())).map(Written::Forecast).collect()
     }
 }
 
@@ -149,7 +165,7 @@ fn counted(said: &[Said], days: &BTreeSet<Date>, tasks: &Hours, known: &[String]
         text.push_str(&format!("\n\n# Tasks that the user added by hand\n\n{}", tasks.most(usize::MAX)));
     }
     if !known.is_empty() {
-        text.push_str("\n\n# Expected already, so do not repeat it\n");
+        text.push_str("\n\n# Expected already, or dropped not long ago, so do not repeat it\n");
         text.extend(known.iter().map(|known| format!("\n- {}", json!(known))));
     }
     text.push_str(&format!("\n\nWrite at most {most} predictions. Answer with JSON only."));

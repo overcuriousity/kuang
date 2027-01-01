@@ -131,28 +131,25 @@ impl Store {
         rows.fetch_all(&self.pool).await?.into_iter().map(Forecast::try_from).collect()
     }
 
-    /// How many are neither kept nor dropped yet.
-    pub(crate) async fn undecided_forecasts(&self) -> Result<usize, Error> {
-        let open = self.open_forecasts().await?;
-        Ok(open.iter().filter(|forecast| forecast.state == ForecastState::Checking).count())
-    }
-
-    /// What the newest of these say.
-    pub(crate) async fn expected_texts(&self, most: usize) -> Result<Vec<String>, Error> {
-        let open = self.open_forecasts().await?.into_iter().rev();
-        Ok(open.take(most).map(|forecast| forecast.form.text).collect())
+    /// How many are neither kept nor dropped yet, and how many of these are about one weekday.
+    pub(crate) async fn undecided_forecasts(&self) -> Result<(usize, usize), Error> {
+        let mut open = self.open_forecasts().await?;
+        open.retain(|forecast| forecast.state == ForecastState::Checking);
+        Ok((open.len(), open.iter().filter(|forecast| forecast.form.is_weekly()).count()))
     }
 
     /// What is expected, and what was until it was dropped not long ago. None of it is to be expected anew.
+    /// The newest of each first.
     pub(crate) async fn known_forms(&self, now: OffsetDateTime) -> Result<Vec<Form>, Error> {
         let since = now - Duration::days(i64::from(FORECAST_DAYS));
-        let forms = sqlx::query_scalar!(
-            r#"SELECT form AS "form!: Json<Form>" FROM forecasts INDEXED BY forecasts_open WHERE state <> 'dropped'
-               UNION ALL SELECT form FROM forecasts INDEXED BY forecasts_dropped
-               WHERE dropped_at IS NOT NULL AND julianday(dropped_at) >= julianday(?)"#,
+        let open = self.open_forecasts().await?.into_iter().rev().map(|forecast| forecast.form);
+        let dropped = sqlx::query_scalar!(
+            r#"SELECT form AS "form: Json<Form>" FROM forecasts INDEXED BY forecasts_dropped
+               WHERE dropped_at IS NOT NULL AND julianday(dropped_at) >= julianday(?) ORDER BY julianday(dropped_at) DESC"#,
             since
         );
-        Ok(forms.fetch_all(&self.pool).await?.into_iter().map(|form| form.0).collect())
+        let dropped = dropped.fetch_all(&self.pool).await?.into_iter().map(|form| form.0);
+        Ok(open.chain(dropped).collect())
     }
 
     /// Notes what this day has shown of these predictions, or that it does not count, and keeps or drops those of which that is
