@@ -11,7 +11,9 @@ use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use kuang::background::schedule::Schedule;
-use kuang::checks::Wordings;
+use kuang::checks::{Matter, Wordings};
+use kuang::config::Settings;
+use kuang::llm::Pool;
 use kuang::memory::words;
 use kuang::store::changes::{Source, Undone, What};
 use kuang::store::memories::{Added, NewMemory};
@@ -1339,6 +1341,13 @@ async fn gone_wrong(server: &Server) {
                    WHERE id = ?";
         sqlx::query(sql).bind(now).bind(run).execute(&pool).await.unwrap();
     };
+    // No loop counts what somebody has said of whom nothing is known.
+    let decider = support::decider(&Settings::default(), Pool::new(Vec::new()), &std::env::temp_dir(), &store);
+    for (question, wording) in [("misled", "w"), ("caused", decider.wording(Matter::Caused))] {
+        let sql = "INSERT INTO judge_rates (judge, question, wording, good_accepted, good, bad_caught, bad, updated_at)
+                   VALUES ('m', ?, ?, 20, 20, 20, 20, ?)";
+        sqlx::query(sql).bind(question).bind(wording).bind(now).execute(&pool).await.unwrap();
+    }
     for content in [BICYCLE, CANOE] {
         let memory = NewMemory {
             content: content.into(),
@@ -1351,8 +1360,7 @@ async fn gone_wrong(server: &Server) {
         let Added::New(memory) = store.add_memory(memory, now).await.unwrap() else { panic!("{content}") };
         for _ in 0..4 {
             let run = run("chat", false).await;
-            let sql =
-                "INSERT INTO effects (run_id, kind, item, relied, misled, judge) VALUES (?, 'memory', ?, 1, 1, 'm')";
+            let sql = "INSERT INTO effects (run_id, kind, item, relied, misled, judge) VALUES (?, 'memory', ?, 1, 1, 'm w, m w')";
             sqlx::query(sql).bind(run).bind(memory.id).execute(&pool).await.unwrap();
             missed(run).await;
         }
