@@ -36,6 +36,11 @@ pub enum Source {
 
 impl Source {
     /// Nobody has asked for what it does.
+    /// A model chose the words, so without a quotation nothing shows that the owner has said it.
+    pub(super) fn is_of_a_model(self) -> bool {
+        matches!(self, Self::Chat | Self::Worker | Self::Harvest)
+    }
+
     pub(super) fn is_automatic(self) -> bool {
         match self {
             Self::Owner | Self::Chat | Self::Worker | Self::Import => false,

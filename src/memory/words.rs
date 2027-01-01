@@ -79,7 +79,15 @@ impl Words {
     pub(crate) fn share_in(&self, other: &Self) -> f64 {
         self.0.intersection(&other.0).count() as f64 / self.0.len().max(1) as f64
     }
+
+    /// Whether the two texts say nearly the same.
+    pub(crate) fn are_nearly(&self, other: &Self) -> bool {
+        self.share_in(other) > MOST_SHARED && other.share_in(self) > MOST_SHARED
+    }
 }
+
+/// A text with a larger part of its words from another one only repeats that.
+pub(crate) const MOST_SHARED: f64 = 0.7;
 
 fn term(word: &str) -> String {
     start_of(word).map_or_else(|| quoted(word), |start| format!("{}*", quoted(&start)))
