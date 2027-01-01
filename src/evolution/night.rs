@@ -431,6 +431,10 @@ impl Housekeeping {
                     None => Went::Over,
                 };
                 self.pairs_wait.store(went == Went::Waits, Ordering::Relaxed);
+                // It goes on, and the night does not count it among the compared ones.
+                if went == Went::Unanswered {
+                    return Ok(Some(0));
+                }
                 usize::from(went == Went::Asked)
             }
             Part::Inbox | Part::Contents | Part::Notes => return self.sweep(part, now).await,

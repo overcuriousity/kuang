@@ -120,6 +120,10 @@ pub const SOURCE_FEWEST: u32 = 4;
 /// at less. A step begins a new window too, so that enough is saved by the new threshold to be compared.
 pub const SOURCE_DAYS: u32 = 56;
 
+/// With fewer runs with what was learned, or fewer in which some of it was left out by itself, the owner is shown no
+/// comparison: of so many, a share is known to about 20 points.
+pub const LEFT_OUT_FEWEST: u32 = 30;
+
 /// How often it is seen whether a window is full.
 pub const SOURCE_REST_HOURS: u32 = 24;
 

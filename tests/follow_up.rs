@@ -987,3 +987,39 @@ async fn without_evolution_nobody_is_asked_how_a_run_went() {
     }
     service.shutdown().await;
 }
+
+/// Otherwise months of runs would be asked about one after the other, as fast as the judge answers.
+#[tokio::test]
+async fn what_piled_up_while_evolution_was_off_is_not_asked_about_afterwards() {
+    let (mut j, _decision) = decided(Some(0.9)).await;
+    let pool = j.f.store.pool.clone();
+    let count = async |sql: &'static str| sqlx::query_scalar::<_, i64>(sql).fetch_one(&pool).await.unwrap();
+    j.f.restart(|settings| settings.evolution.enabled = false);
+    let service = j.f.service();
+    service.resume().await.unwrap();
+    service.shutdown().await;
+    let run = j.f.ask("When does it open?").await.id;
+    for topic in ["used", "caused", "case"] {
+        let sql = "INSERT OR REPLACE INTO asked_runs (run_id, topic) VALUES (?, ?)";
+        sqlx::query(sql).bind(run).bind(topic).execute(&pool).await.unwrap();
+    }
+    sqlx::query("INSERT INTO to_weigh (loop, item) VALUES ('memories', 7), ('judges', 7)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    // Still off.
+    let service = j.f.service();
+    service.resume().await.unwrap();
+    service.shutdown().await;
+    assert_eq!(count("SELECT COUNT(*) FROM asked_runs WHERE NOT done").await, 3);
+
+    j.f.store.store.evolve(true).await.unwrap();
+    assert_eq!(count("SELECT COUNT(*) FROM asked_runs WHERE NOT done").await, 0);
+    assert_eq!(count("SELECT COUNT(*) FROM to_weigh WHERE loop <> 'judges'").await, 0);
+    assert_eq!(count("SELECT COUNT(*) FROM to_weigh").await, 1);
+    assert_eq!(count("SELECT run FROM skill_runs_after").await, run);
+    // A later start takes nothing away.
+    sqlx::query("UPDATE asked_runs SET done = 0 WHERE topic = 'used'").execute(&pool).await.unwrap();
+    j.f.store.store.evolve(true).await.unwrap();
+    assert_eq!(count("SELECT COUNT(*) FROM asked_runs WHERE NOT done").await, 1);
+}

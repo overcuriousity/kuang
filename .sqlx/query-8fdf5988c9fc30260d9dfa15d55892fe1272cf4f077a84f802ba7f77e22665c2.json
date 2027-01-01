@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE skill_runs_after SET run = (SELECT COALESCE(MAX(id), 0) FROM runs)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": []
+  },
+  "hash": "8fdf5988c9fc30260d9dfa15d55892fe1272cf4f077a84f802ba7f77e22665c2"
+}

@@ -819,8 +819,8 @@ async fn a_notice_is_told_apart_from_an_answer_and_from_a_new_conversation() {
     f.add(f.autonomous(daily(), TaskMode::AutonomousNotify)).await;
     let notice = f.fire("2026-12-27 09:00").await.notices.remove(0);
 
-    assert_eq!(store.rate_last_run(f.thread, Verdict::Met).await.unwrap(), kuang::store::Rating::Noted);
-    assert_eq!(store.run(chat.id).await.unwrap().verdict, Verdict::Met);
+    assert_eq!(store.rate_last_run(f.thread, Verdict::Met).await.unwrap(), kuang::store::Rating::Notice);
+    assert_eq!(store.run(chat.id).await.unwrap().verdict, Verdict::Unknown);
     assert_eq!(store.run(notice.run.id).await.unwrap().verdict, Verdict::Unknown);
 
     f.finish(f.started("2026-12-27 09:00").await, "Dry.").await;

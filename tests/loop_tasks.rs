@@ -742,3 +742,22 @@ async fn a_success_that_only_a_poor_judge_has_seen_gives_no_further_rewrites() {
         assert_eq!(l.task(task).await.status, expected, "{judge}");
     }
 }
+
+/// It is another one than those that the task was paused for, and is under way when the owner undoes that.
+#[tokio::test]
+async fn a_run_under_way_counts_for_a_task_that_keeps_its_text() {
+    let l = Loop::new(json!({"missed_task": "pause"})).await;
+    let task = l.add(Some(OLD), false).await;
+    l.missed(task, 3).await;
+    l.finish().await;
+    assert_eq!(l.task(task).await.status, TaskStatus::Paused);
+    let run = l.ran(task, Verdict::NotMet, false).await;
+    let sql = "UPDATE runs SET status = 'running', ended_at = NULL WHERE id = ?";
+    sqlx::query(sql).bind(run).execute(&l.f.store.pool).await.unwrap();
+    l.undo().await;
+    let counted = async || -> i64 {
+        let sql = "SELECT counted_run FROM tasks WHERE id = ?";
+        sqlx::query_scalar(sql).bind(task).fetch_one(&l.f.store.pool).await.unwrap()
+    };
+    assert_eq!(counted().await, run - 1);
+}

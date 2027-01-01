@@ -798,6 +798,7 @@ impl Service {
     pub async fn resume(&self) -> Result<(), Error> {
         let ServiceParts { store, engine, runner, settings, .. } = &*self.parts;
         store.look_back(settings.looks_back()).await?;
+        store.evolve(settings.evolution.enabled).await?;
         store.measure_judges(settings.measures_judges()).await?;
         let open_threads = recover(store, engine.tools()).await?;
         self.librarian.get_or_init(|| {

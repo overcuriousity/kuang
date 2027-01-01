@@ -541,6 +541,10 @@ async fn a_pair_without_an_answer_keeps_no_other_from_its_question_but_three_in_
     });
     b.night_with(&settings, b.backends(), NOW + DAY).await;
     assert_eq!((judge.requests().len(), answered(&b).await), (13, 3));
+    // The owner is told of those alone that were compared.
+    let sql = "SELECT COALESCE(done ->> 'pairs', 0) FROM nights WHERE day <> 'before' ORDER BY day";
+    let told: Vec<i64> = sqlx::query_scalar(sql).fetch_all(&b.t.pool).await.unwrap();
+    assert_eq!(told, [0, 3]);
 }
 
 #[tokio::test]

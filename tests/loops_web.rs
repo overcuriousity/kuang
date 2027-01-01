@@ -264,3 +264,52 @@ async fn a_source_shows_what_counts_since_the_last_look() {
         ],
     );
 }
+
+/// Nobody else reads what the draw for each memory and skill is made for.
+#[tokio::test]
+async fn how_runs_went_without_what_was_learned_is_shown_once_there_are_enough() {
+    let g = garden().await;
+    let pool = &g.a.st.pool;
+    let run = g.answered("When?", "At nine.").await.0;
+    let (boat, dog) = (saved(&g, run, "A boat.", false).await, saved(&g, run, "A dog.", false).await);
+    let compared = async |count: usize, left_out: bool, met: usize, judge: Option<&str>| {
+        for at in 0..count {
+            let sql =
+                "INSERT INTO runs (thread_id, kind, status, created_at, ended_at) VALUES (?, 'chat', 'done', ?2, ?2)";
+            let run = sqlx::query(sql).bind(g.thread).bind(now()).execute(pool).await.unwrap().last_insert_rowid();
+            let by = if judge.is_some() { VerdictSource::Model } else { VerdictSource::Owner };
+            let verdict = if at < met { Verdict::Met } else { Verdict::NotMet };
+            g.store.judge_run(run, by, Some(verdict), judge, None, now()).await.unwrap();
+            shown(&g, run, boat, 0, left_out).await;
+            // This one could not be left out, so it says nothing.
+            shown(&g, run, dog, 1, false).await;
+        }
+        sqlx::query("UPDATE shown SET could_be_withheld = 1 WHERE item = ?").bind(boat).execute(pool).await.unwrap();
+    };
+    let page = async || {
+        let page = g.page("/loops").await;
+        between(&page, "id=\"left-out\"", "</section>").to_owned()
+    };
+    support::is_poor(pool, "bad").await;
+    compared(40, false, 30, None).await;
+    compared(29, true, 15, None).await;
+    // What a poor judge has said, and what was left out with its whole source, are not in it.
+    compared(5, true, 5, Some("bad w")).await;
+    let sql = "UPDATE shown SET source_withheld = 1 WHERE run_id = (SELECT MAX(run_id) FROM shown)";
+    compared(1, true, 1, None).await;
+    sqlx::query(sql).execute(pool).await.unwrap();
+    has(
+        &page().await,
+        &["too few to say, 40 runs with a memory and 29 in which it was left out, of at least 30 each."],
+    );
+    compared(1, true, 0, None).await;
+    let shown = page().await;
+    let told = "30 of 40 runs with a memory went well, 15 of 30 in which it was left out: 25 points better with it.";
+    has(&shown, &[told, "Skills: none could be left out in the last 28 days."]);
+}
+
+#[tokio::test]
+async fn what_the_page_counts_is_not_read_from_all_runs() {
+    let queries = [("without what was learned", "AS \"well_without!", "USING INDEX runs_judged (<expr>>?)")];
+    support::assert_plans(&queries, &["SCAN CONSTANT ROW"]).await;
+}

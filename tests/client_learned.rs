@@ -527,7 +527,12 @@ async fn the_messengers_are_listed_with_what_the_owner_can_do() {
 async fn loops_are_shown_as_text_and_as_json() {
     let s = setup().await;
     let said = s.client.says(&["loops"]).await;
-    for part in ["Memories: Help more often than they mislead.", "Cases: 0, sealed: 0", "Last night: none"] {
+    for part in [
+        "Memories: Help more often than they mislead.",
+        "Skills: none could be left out",
+        "Cases: 0, sealed: 0",
+        "Last night: none",
+    ] {
         assert!(said.contains(part), "{said}");
     }
     let answer: Value = serde_json::from_str(&s.client.says(&["loops", "--json"]).await).unwrap();

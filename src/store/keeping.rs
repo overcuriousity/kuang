@@ -150,7 +150,15 @@ impl Store {
             .execute(&mut *tx)
             .await?;
             if *is_worker {
-                sqlx::query!("DELETE FROM messages WHERE run_id = ?", id).execute(&mut *tx).await?;
+                // As above, so that no reference to one can stop the night.
+                sqlx::query!(
+                    "DELETE FROM messages WHERE run_id = ?
+                       AND NOT EXISTS (SELECT 1 FROM checks WHERE message_id = messages.id)
+                       AND NOT EXISTS (SELECT 1 FROM files WHERE message_id = messages.id)",
+                    id
+                )
+                .execute(&mut *tx)
+                .await?;
             }
             sqlx::query!("UPDATE runs SET unchecked = 1 WHERE id = ?", id).execute(&mut *tx).await?;
         }

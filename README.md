@@ -61,7 +61,7 @@ kuang chat "Remind me tomorrow at 09:00 to water the plants"
 
 Kuang keeps what will still be true later, in the same database as everything else:
 
-- **Memories**: facts about you, such as where you live or how you like your answers. Kuang saves them in the chat, and also looks for them in the background in conversations that have been quiet for a while. Each says where it came from. When there is no room for all, those come first that have helped earlier answers. About one in ten is left out of an answer by chance, to see whether it helps; Kuang can still look it up.
+- **Memories**: facts about you, such as where you live or how you like your answers. Kuang saves them in the chat, and also looks for them in the background in conversations that have been quiet for a while. Each says where it came from. When there is no room for all, those come first that have helped earlier answers. About one in ten is left out of an answer by chance, to see whether it helps, so now and then an answer lacks something that Kuang knows. It can still look it up. The Loops page shows how answers went with and without, and `[app.evolution] enabled = false` turns this off.
 - **Skills**: how something is done, step by step. Kuang saves them in the chat, and writes one by itself after work with at least three tool calls that was confirmed, by a check of a worker, by a judge who finds that an answer did what you had asked for, by your next message or by your `/good`. The list of skills that the model is given counts all of these as confirmed. A judge says first whether such work can come up again and whether there is a skill for it already.
 - **Your earlier messages** can be searched, by you and by Kuang.
 
@@ -128,7 +128,7 @@ By these verdicts Kuang changes what it has learned, without asking you. Each ch
 - **A task** of a worker that misses its aim three times in a row goes on, gets another text or is paused, and its chat is told.
 - **The judges** are measured too. One that is wrong too often about a question is no longer asked it.
 
-To see whether something helps, Kuang now and then leaves a memory or a skill out of a prompt. What you have undone is not done again for the same reason.
+To see whether something helps, Kuang leaves each memory and each skill out of about one prompt in ten. The Loops page shows how answers went with and without, once there are 30 of each. What you have undone is not done again for the same reason.
 
 The Loops page, `/loops` and `kuang loops` show what is measured, what was changed last and why. When something was changed, Kuang says so at most once a day, in the chat you used last. On the page you can also take back all that came from one web page, file or run.
 

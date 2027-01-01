@@ -46,7 +46,7 @@ impl Engine {
             let subject = Wanted::new(self.subject(run, scope).await?);
             let memories = if of_memories { self.memories_about(&subject, run, scope).await? } else { Vec::new() };
             let skills = if of_skills { self.skills_about(&subject, run, scope).await? } else { Vec::new() };
-            store.look_up(run.id, &memories, &skills, self.parts.evolution.left_out()).await?;
+            store.look_up(run.id, &memories, &skills, self.parts.leave_out).await?;
         }
         let memories = if of_memories { store.shown_memories(run.id).await? } else { Vec::new() };
         let skills = if of_skills { store.shown_skills(run.id).await? } else { Vec::new() };
@@ -207,7 +207,7 @@ impl Engine {
             expected = self.newest_memories(self.parts.memory.shown).await?;
         }
         let list = MemoryList::new(&self.chosen_memories(expected, scope));
-        let is_hinted = self.parts.evolution.left_out().is_on();
+        let is_hinted = self.parts.leave_out.is_on();
         Ok(list.map(|list| {
             if is_hinted { MemoryList::incomplete(Some(list), self.parts.path.may_use(scope, RECALL)) } else { list }
         }))
@@ -229,7 +229,7 @@ impl Engine {
             expected = self.first_skills(self.parts.skills.shown).await?;
         }
         let list = SkillList::new(self.chosen_skills(expected, scope));
-        let is_hinted = self.parts.evolution.left_out().is_on();
+        let is_hinted = self.parts.leave_out.is_on();
         Ok(list.map(|list| if is_hinted { SkillList::incomplete(Some(list)) } else { list }))
     }
 }

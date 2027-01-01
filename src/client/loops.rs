@@ -17,6 +17,9 @@ struct Loops {
     on: bool,
     timezone: String,
     loops: Vec<Loop>,
+    /// A server of an earlier version does not say it.
+    #[serde(default)]
+    left_out: Vec<LeftOut>,
     judges: Vec<Judge>,
     cases: Cases,
     night: Night,
@@ -39,6 +42,11 @@ struct Act {
     why: String,
     change: Option<i64>,
     undone: bool,
+}
+
+#[derive(Deserialize)]
+struct LeftOut {
+    told: String,
 }
 
 #[derive(Deserialize)]
@@ -101,6 +109,12 @@ impl Loops {
                 };
                 text.push_str(&format!("  {}: {} {}{way_back}\n", one_line(&day), one_line(what), one_line(why)));
             }
+        }
+        if !self.left_out.is_empty() {
+            text.push_str("\nLeft out by chance, to compare:\n");
+        }
+        for LeftOut { told } in &self.left_out {
+            text.push_str(&format!("  {}\n", one_line(told)));
         }
         if !self.judges.is_empty() {
             let share = |right: f64, all: f64| {

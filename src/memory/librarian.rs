@@ -205,7 +205,7 @@ pub(crate) fn jobs(parts: &ServiceParts) -> Vec<Box<dyn AnyJob>> {
     }
     if settings.evolution.enabled && settings.memory.enabled {
         jobs.push(boxed(Memories::new(store.clone())));
-        if settings.decision.as_ref().is_some_and(|decision| decision.active) {
+        if settings.weighs_sources() {
             jobs.push(boxed(Sources::new(store.clone())));
         }
     }

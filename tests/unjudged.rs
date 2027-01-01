@@ -551,3 +551,16 @@ async fn an_answer_about_what_has_changed_meanwhile_is_dropped() {
     assert_eq!(did.unwrap(), Did::Something);
     assert_eq!((state(&f, id).await, decisions(&f).await.len()), (MemoryState::Deleted, 0));
 }
+
+/// Nothing of it marks a run either.
+#[tokio::test]
+async fn a_memory_made_of_what_was_cleared_is_not_asked_about() {
+    let (f, judge) = judged_by(Some("no")).await;
+    let pair = [memory(&f, OPENS, None).await, memory(&f, "The library closes at six.", None).await];
+    let now = OffsetDateTime::now_utc();
+    assert_eq!(finish(&f, now).await, 2);
+    let both = Relation::BothNeeded("The library is open from ten to six.".into());
+    assert!(f.store.store.merge(pair[0], pair[1], &both, None, &[], now).await.unwrap());
+    assert!(!marks(&f).await);
+    assert_eq!((finish(&f, now).await, judge.requests().len()), (0, 2));
+}

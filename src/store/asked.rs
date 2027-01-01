@@ -103,6 +103,24 @@ impl Store {
         Ok(())
     }
 
+    /// Whether the loops are on. To be called before any run goes on. Triggers note what there is to ask about each run also
+    /// while they are not. That would be asked of months at once, so none of it is, and the skills are counted from here on:
+    /// of the runs meanwhile the failures would be missing among the successes.
+    pub async fn evolve(&self, is_on: bool) -> Result<(), Error> {
+        let mut tx = self.write().await?;
+        let changed = sqlx::query!("UPDATE followed SET evolves = ?1 WHERE evolves <> ?1", is_on);
+        if changed.execute(&mut *tx).await?.rows_affected() > 0 && is_on {
+            sqlx::query!("UPDATE asked_runs SET done = 1 WHERE NOT done").execute(&mut *tx).await?;
+            // What the owner has said meanwhile still tells how good the judges are, and nobody is asked for that.
+            sqlx::query!("DELETE FROM to_weigh WHERE loop <> 'judges'").execute(&mut *tx).await?;
+            sqlx::query!("UPDATE skill_runs_after SET run = (SELECT COALESCE(MAX(id), 0) FROM runs)")
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Finds out of the next messages of the owner which answers they follow, and notes that a judge is to be asked about
     /// these. False when there was no message that it had not looked at.
     pub(crate) async fn pair_follow_ups(&self, owner: &str) -> Result<bool, Error> {

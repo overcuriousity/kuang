@@ -58,6 +58,8 @@ struct Found {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Went {
     Asked,
+    /// Nobody has answered about it, so it is asked about in another night. There can be more.
+    Unanswered,
     /// There is none.
     Over,
     /// There is one, but not for this night: enough were asked about, or no judge is there who can say it.
@@ -131,7 +133,7 @@ impl Pairs {
                             *found = None;
                             return Ok(Went::Waits);
                         }
-                        return Ok(Went::Asked);
+                        return Ok(Went::Unanswered);
                     }
                     if !has_failed {
                         // These two may be what ends the server of the model, so the others come before them.

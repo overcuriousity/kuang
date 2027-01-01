@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT DISTINCT address AS \"address!: String\" FROM readings WHERE kind = ?1\n               UNION\n               SELECT workspace_path FROM files WHERE ?1 = 'file' AND workspace_path IS NOT NULL",
+  "describe": {
+    "columns": [
+      {
+        "name": "address!: String",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "readings",
+            "name": "address"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "1019d03657300bbd456984c898a1859ce9d5871575bbd952786dd5320373ae41"
+}

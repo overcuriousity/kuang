@@ -89,6 +89,12 @@ enum Step {
     Release(i64),
 }
 
+/// A skill as the model sees it. A page can have led to its summary, and as long as no judge has cleared that it has a mark.
+fn line(name: &str, summary: &str, is_uncleared: bool) -> String {
+    let summary = if is_uncleared { marked("skill", summary) } else { without_marks(summary) };
+    format!("{name}: {summary}")
+}
+
 impl Drafts {
     pub fn new(parts: DraftParts) -> Self {
         Self { parts, compared: Arc::default(), planned: Planned::default() }
@@ -321,7 +327,13 @@ impl Drafts {
         let near = fused([by_words, by_meaning], usize::MAX).into_iter().map(|found| found.item);
         let places: HashMap<i64, usize> = near.zip(0..).collect();
         skills.sort_by_key(|skill| places.get(&skill.id).copied().unwrap_or(usize::MAX));
-        let line = |skill: Skill| Some(format!("{}: {}", skill.name, skill.current?.summary));
+        let current: Vec<i64> =
+            skills.iter().filter_map(|skill| skill.current.as_ref()).map(|current| current.id).collect();
+        let uncleared = store.uncleared_versions_among(&current).await?;
+        let line = |skill: Skill| {
+            let current = skill.current?;
+            Some(line(&skill.name, &current.summary, uncleared.contains(&current.id)))
+        };
         Ok(skills.into_iter().filter_map(line).collect())
     }
 
@@ -355,11 +367,8 @@ impl Drafts {
         known.truncate(MOST_SKILLS);
         let mut suspended = self.parts.store.suspended_skills().await?;
         suspended.truncate(MOST_SKILLS);
-        let line = |(name, summary, is_uncleared): (String, String, bool)| {
-            let summary = if is_uncleared { marked("skill", &summary) } else { without_marks(&summary) };
-            format!("{name}: {summary}")
-        };
-        let suspended = suspended.into_iter().map(line).collect();
+        let suspended =
+            suspended.iter().map(|(name, summary, is_uncleared)| line(name, summary, *is_uncleared)).collect();
         let mut runs = Vec::with_capacity(group.runs.len());
         for Confirmed { run, aim } in &group.runs {
             runs.push((aim.clone(), self.calls(*run).await?));

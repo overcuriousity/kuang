@@ -14,12 +14,12 @@ use crate::engine::prompt::shown;
 use crate::error::Error;
 use crate::evolution::night::in_words;
 use crate::evolution::rules::{
-    JUDGE_FEWEST, MEMORY_HARMS, SKILL_FAILS, SOURCE_DAYS, SOURCE_FEWEST, TASK_MISSED_IN_A_ROW,
+    JUDGE_FEWEST, LEFT_OUT_FEWEST, MEMORY_HARMS, SKILL_FAILS, SOURCE_DAYS, SOURCE_FEWEST, TASK_MISSED_IN_A_ROW,
 };
 use crate::evolution::told::{question_in_words, short, told};
 use crate::store::Question;
 use crate::store::changes::{Area, Source};
-use crate::store::overview::{Loop, Went};
+use crate::store::overview::{Learned, Loop, Went};
 use crate::store::sources::Weighed;
 
 /// For so long back the loops are measured.
@@ -32,6 +32,8 @@ pub struct Loops {
     /// Over so many days the values are counted.
     pub days: u32,
     pub loops: Vec<LoopView>,
+    /// How runs went with something that was learned, and how those from which it was left out by chance.
+    pub left_out: Vec<LeftOutView>,
     /// How often each judge was right, as it is asked now.
     pub judges: Vec<JudgeView>,
     pub cases: CasesView,
@@ -54,6 +56,20 @@ pub struct LoopView {
     pub measured: Vec<String>,
     /// The last thing that it did.
     pub last: Option<Acted>,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct LeftOutView {
+    /// `memories` or `skills`. Each of them is counted once for each run that it could be left out of.
+    pub name: &'static str,
+    pub with: u32,
+    pub with_well: u32,
+    pub without: u32,
+    pub without_well: u32,
+    /// By how much the share of what went well is higher with it, from -1 to 1. Nothing as long as there are too few.
+    pub difference: Option<f64>,
+    /// All of it in words.
+    pub told: String,
 }
 
 #[derive(Debug, Clone, Serialize, ToSchema)]
@@ -151,6 +167,47 @@ impl CasesView {
     }
 }
 
+impl LeftOutView {
+    fn of(kind: Learned, with: Went, without: Went) -> Self {
+        let (name, title, one) = match kind {
+            Learned::Memories => ("memories", "Memories", "a memory"),
+            Learned::Skills => ("skills", "Skills", "a skill"),
+        };
+        let is_enough = with.all.min(without.all) >= LEFT_OUT_FEWEST;
+        let share = |of: Went| f64::from(of.well) / f64::from(of.all);
+        let difference = is_enough.then(|| share(with) - share(without));
+        let told = match difference {
+            _ if with.all + without.all == 0 => format!("{title}: none could be left out in the last {DAYS} days."),
+            None => format!(
+                "{title}: too few to say, {} runs with {one} and {} in which it was left out, of at least \
+                 {LEFT_OUT_FEWEST} each.",
+                with.all, without.all
+            ),
+            Some(difference) => {
+                let points = (difference * 100.0).round();
+                let better = match points {
+                    0.0 => "no difference".to_owned(),
+                    points if points > 0.0 => format!("{points:.0} points better with it"),
+                    points => format!("{:.0} points worse with it", -points),
+                };
+                format!(
+                    "{title}: {} of {} runs with {one} went well, {} of {} in which it was left out: {better}.",
+                    with.well, with.all, without.well, without.all
+                )
+            }
+        };
+        Self {
+            name,
+            with: with.all,
+            with_well: with.well,
+            without: without.all,
+            without_well: without.well,
+            difference,
+            told,
+        }
+    }
+}
+
 impl LoopView {
     /// Of a loop with a single share of what went well.
     fn of(of: Loop, went: Went, fewest: u32, what: [&str; 2], first: &str, last: Option<Acted>) -> Self {
@@ -241,12 +298,18 @@ impl Service {
             "It begins once you rate an answer with /good or /bad, or mark a check.",
             self.last_act(Loop::Judges).await?,
         );
+        let mut left_out = Vec::new();
+        for kind in [Learned::Memories, Learned::Skills] {
+            let (with, without) = store.went_without(kind, since).await?;
+            left_out.push(LeftOutView::of(kind, with, without));
+        }
         let night = store.last_night().await?;
         let (count, sealed) = store.case_counts().await?;
         Ok(Loops {
             on: settings.evolution.enabled,
             days: DAYS,
             loops: vec![memories, self.sources().await?, skills, tasks, judges],
+            left_out,
             judges: self.judges().await?,
             cases: CasesView { count, sealed },
             night: LastNight {
@@ -298,8 +361,7 @@ impl Service {
             measured.push(format!("{went}.{}{steps}", when.unwrap_or_default()));
         }
         if measured.is_empty() {
-            let acts = settings.decision.as_ref().is_some_and(|decision| decision.active);
-            let first = if acts {
+            let first = if settings.decision.as_ref().is_some_and(|decision| decision.active) {
                 "It begins once all from one source was left out of some answers."
             } else {
                 "It needs a decision model, which app.decision in the configuration sets."
@@ -378,7 +440,7 @@ struct Listed<'a> {
 
 impl fmt::Display for Listed<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { loops: Loops { on, loops, judges, cases, night, .. }, timezone } = self;
+        let Self { loops: Loops { on, loops, left_out, judges, cases, night, .. }, timezone } = self;
         if !on {
             writeln!(f, "These loops are off in the configuration.")?;
         }
@@ -390,6 +452,11 @@ impl fmt::Display for Listed<'_> {
             }
             f.write_char('\n')?;
         }
+        writeln!(f, "Left out by chance, to compare:")?;
+        for LeftOutView { told, .. } in left_out {
+            writeln!(f, "{told}")?;
+        }
+        f.write_char('\n')?;
         let asked = judges.iter().filter(|judge| judge.asked).count();
         if asked > 0 {
             writeln!(f, "Questions with a measured judge: {asked}. The page /loops lists them.")?;

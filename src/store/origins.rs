@@ -144,16 +144,21 @@ impl Store {
         timezone: &str,
     ) -> Result<TakenBack, Error> {
         let now = now.to_offset(UtcOffset::UTC);
-        let mut tx = self.write().await?;
-        let (view, is_noted) = match origin {
+        // Before the transaction, because that holds up whoever writes, and there can be very many.
+        let named = match origin {
             Origin::Page(address) => {
-                let same = |saved: &str| page_address(saved).as_deref() == Some(address);
-                self.had_in_view(&mut tx, Read::Page, now, same).await?
+                self.saved_as(Read::Page, address, |saved| page_address(saved).as_deref() == Some(address)).await?
             }
             Origin::File(path) => {
-                let path = exact(&mut tx, path, workspace).await?;
-                self.had_in_view(&mut tx, Read::File, now, |saved| file_address(saved, workspace) == path).await?
+                let path = exact(&mut *self.pool.acquire().await?, path, workspace).await?;
+                self.saved_as(Read::File, &path, |saved| file_address(saved, workspace) == path).await?
             }
+            Origin::Run(_) => BTreeSet::new(),
+        };
+        let mut tx = self.write().await?;
+        let (view, is_noted) = match origin {
+            Origin::Page(_) => self.had_in_view(&mut tx, Read::Page, &named, now).await?,
+            Origin::File(_) => self.had_in_view(&mut tx, Read::File, &named, now).await?,
             Origin::Run(run) => {
                 let known = runs::find(&mut tx, *run).await?;
                 if known.is_none_or(|run| run.kind == RunKind::Notice) {
@@ -198,22 +203,49 @@ impl Store {
         Ok(taken)
     }
 
+    /// All ways in which this address was saved: before an update also others than the one in which it is now.
+    async fn saved_as(
+        &self,
+        kind: Read,
+        address: &str,
+        is_it: impl Fn(&str) -> bool,
+    ) -> Result<BTreeSet<String>, Error> {
+        let saved = sqlx::query_scalar!(
+            r#"SELECT DISTINCT address AS "address!: String" FROM readings WHERE kind = ?1
+               UNION
+               SELECT workspace_path FROM files WHERE ?1 = 'file' AND workspace_path IS NOT NULL"#,
+            kind
+        );
+        let saved = saved.fetch_all(&self.pool).await?;
+        Ok(saved.into_iter().filter(|saved| is_it(saved)).chain([address.to_owned()]).collect())
+    }
+
     /// The runs that had something in view that was read at such an address, and whether its text was always noted. Notes that
     /// it is taken back.
     async fn had_in_view(
         &self,
         db: &mut SqliteConnection,
         kind: Read,
+        named: &BTreeSet<String>,
         now: OffsetDateTime,
-        is_it: impl Fn(&str) -> bool,
     ) -> Result<(View, bool), Error> {
+        let is_it = |address: &str| named.contains(address);
+        let names = Json(named);
         let rows = sqlx::query!(
-            r#"SELECT run_id AS "run!: i64", address AS "address!: String", sha256,
-                      created_at AS "created_at!: OffsetDateTime" FROM readings WHERE kind = ?1
+            r#"WITH readers(run) AS MATERIALIZED (
+                 SELECT run_id FROM readings WHERE kind = ?1 AND address IN (SELECT value FROM json_each(?2))
+                 UNION
+                 SELECT m.run_id FROM files f JOIN messages m ON m.id = f.message_id
+                 WHERE ?1 = 'file' AND f.workspace_path IN (SELECT value FROM json_each(?2)))
+               SELECT r.run_id AS "run!: i64", r.address AS "address!: String", r.sha256,
+                      r.created_at AS "created_at!: OffsetDateTime"
+               FROM readers x CROSS JOIN readings r ON r.run_id = x.run AND r.kind = ?1
                UNION ALL
-               SELECT m.run_id, f.workspace_path, f.sha256, m.created_at FROM files f JOIN messages m ON m.id = f.message_id
+               SELECT m.run_id, f.workspace_path, f.sha256, m.created_at
+               FROM readers x CROSS JOIN messages m ON m.run_id = x.run JOIN files f ON f.message_id = m.id
                WHERE ?1 = 'file' AND f.workspace_path IS NOT NULL"#,
-            kind
+            kind,
+            names
         );
         let rows = rows.fetch_all(&mut *db).await?;
         // A page that was led to from another address is known by both, in whichever order the run has read them. Its text

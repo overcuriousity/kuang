@@ -281,6 +281,21 @@ impl Settings {
     pub(crate) fn measures_judges(&self) -> bool {
         self.evolution.enabled && self.checks.afterwards
     }
+
+    /// Whether the threshold for saving is set for each source by how runs went that had nothing from it.
+    pub(crate) fn weighs_sources(&self) -> bool {
+        self.evolution.enabled && self.memory.enabled && self.decision.as_ref().is_some_and(|decision| decision.active)
+    }
+
+    /// Nothing is left out for a loop that does not run: an answer without what was learned costs something.
+    pub fn left_out(&self) -> LeaveOut {
+        let LeaveOut { each, source } = self.evolution.leave_out;
+        if self.evolution.enabled {
+            LeaveOut { each, source: if self.weighs_sources() { source } else { 0.0 } }
+        } else {
+            LeaveOut::NOTHING
+        }
+    }
 }
 
 impl Checks {
@@ -462,12 +477,6 @@ impl LeaveOut {
 
     pub(crate) fn is_on(self) -> bool {
         self != Self::NOTHING
-    }
-}
-
-impl Evolution {
-    pub(crate) fn left_out(&self) -> LeaveOut {
-        if self.enabled { self.leave_out } else { LeaveOut::NOTHING }
     }
 }
 
@@ -996,6 +1005,24 @@ mod tests {
     use oc_kit::config::OidcConfig;
 
     use super::*;
+
+    #[test]
+    fn a_source_is_left_out_only_while_somebody_compares_it() {
+        let decides = |active| {
+            let toml =
+                format!("format = \"systemone\"\nbase_url = \"http://127.0.0.1:1/\"\nmodel = \"m\"\nactive = {active}");
+            Settings { decision: Some(toml::from_str(&toml).unwrap()), ..Settings::default() }
+        };
+        let of = |settings: &Settings| (settings.left_out().each, settings.left_out().source);
+        assert_eq!(of(&decides(true)), (0.1, 0.05));
+        assert_eq!(of(&decides(false)), (0.1, 0.0));
+        assert_eq!(of(&Settings::default()), (0.1, 0.0));
+        let mut settings = decides(true);
+        settings.memory.enabled = false;
+        assert_eq!(of(&settings), (0.1, 0.0));
+        settings.evolution.enabled = false;
+        assert_eq!(of(&settings), (0.0, 0.0));
+    }
 
     #[test]
     fn secrets_are_all_configured_keys_and_passwords() {

@@ -90,6 +90,8 @@ async fn new_acts(db: &mut SqliteConnection, after: i64) -> Result<Vec<ActRow>, 
 /// Without the names that a text from outside can have given, because the model reads it in the conversation too.
 fn text(acts: Vec<ActRow>) -> String {
     let count = acts.len();
+    // Its text is not in the message, because the model reads that too.
+    let acts_on_memories = acts.iter().rev().take(MOST).any(|act| act.of == Loop::Memories);
     let line = |mut act: ActRow| {
         act.skill = act.skill.filter(|_| !act.is_outside);
         let Told { what, why } = told(&act);
@@ -100,8 +102,9 @@ fn text(acts: Vec<ActRow>) -> String {
         0 => String::new(),
         more => format!("\n- And {more} more."),
     };
+    let which = if acts_on_memories { " The page Memories shows by the number which one it was." } else { "" };
     format!(
         "I have changed this by how my work went:\n{lines}{more}\n\nThe page Loops and the command /loops show why, and each \
-         change can be undone."
+         change can be undone.{which}"
     )
 }

@@ -585,7 +585,7 @@ async fn no_query_reads_all_runs() {
             "AND julianday(r.ended_at) <= julianday(?2) AND r.kind <> 'nightly'",
             "runs_judged (<expr>>? AND <expr><?)",
         ),
-        ("the runs of the days", "FROM runs r INDEXED BY runs_judged CROSS JOIN shown s", "runs_judged (<expr>>?)"),
+        ("the runs of the days", "WITH of_source(run", "runs_judged (<expr>>?)"),
     ];
     let fine = [
         "SCAN (subquery-",

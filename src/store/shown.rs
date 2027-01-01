@@ -384,7 +384,7 @@ mod tests {
         let draws: Vec<f64> = draws.collect();
         assert_eq!(draws.len(), 10_000);
         assert!(draws.iter().all(|draw| (0.0..1.0).contains(draw)));
-        let left_out = crate::config::Evolution::default().left_out().each;
+        let left_out = crate::config::Evolution::default().leave_out.each;
         let share = draws.iter().filter(|draw| **draw < left_out).count() as f64 / 10_000.0;
         assert!((share - 0.1).abs() <= 0.01, "{share}");
     }

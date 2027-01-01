@@ -864,7 +864,8 @@ pub(super) async fn standing(db: &mut SqliteConnection, id: i64) -> Result<Optio
     find(db, id).await?.map(|task| written(&task.standing())).transpose()
 }
 
-/// Only for `record`. The runs up to now say nothing about the task as it is from here on.
+/// Only for `record`. The runs up to now say nothing about the task as it is from here on. One that is under way with the
+/// same text does.
 pub(super) async fn set_standing(db: &mut SqliteConnection, id: i64, standing: &Value) -> Result<(), Error> {
     let TaskStanding { status, reason, content, prompt, outside, cleared, content_run, prompt_run } =
         read_standing(standing)?;
@@ -876,7 +877,12 @@ pub(super) async fn set_standing(db: &mut SqliteConnection, id: i64, standing: &
     sqlx::query!(
         "UPDATE tasks SET failures = CASE WHEN status <> 'active' AND ?1 = 'active' THEN 0 ELSE failures END,
                           status = ?1, reason = ?2, content = ?3, prompt = ?4, outside = ?5, cleared = ?6,
-                          content_run = ?7, prompt_run = ?8, counted_run = (SELECT COALESCE(MAX(id), 0) FROM runs),
+                          content_run = ?7, prompt_run = ?8,
+                          counted_run = COALESCE((
+                            SELECT MIN(r.id) - 1 FROM workflows f JOIN workers w ON w.workflow_id = f.id
+                            JOIN runs r ON r.id = w.run_id
+                            WHERE NOT ?10 AND f.task_id = ?9 AND w.parent_run IS NULL AND r.ended_at IS NULL),
+                            (SELECT COALESCE(MAX(id), 0) FROM runs)),
                           ended_at = CASE WHEN status = 'deleted' AND ?1 <> 'deleted' THEN NULL ELSE ended_at END,
                           deleted_from = CASE WHEN ?1 = 'deleted' THEN deleted_from END,
                           deleted_at = CASE WHEN ?1 = 'deleted' THEN deleted_at END
@@ -889,7 +895,8 @@ pub(super) async fn set_standing(db: &mut SqliteConnection, id: i64, standing: &
         cleared,
         content_run,
         prompt_run,
-        id
+        id,
+        has_other_text
     )
     .execute(&mut *db)
     .await?;

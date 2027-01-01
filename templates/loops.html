@@ -53,6 +53,13 @@
     </li>
   {%- endfor %}
   </ul>
+  <section class="oc-stack" id="left-out" aria-labelledby="left-out-title">
+    <h2 class="oc-text-section" id="left-out-title">With and without what was learned</h2>
+    <p class="oc-secondary">Each memory and each skill is left out of one prompt in ten by chance, so that it shows what they change.</p>
+    {%- for line in left_out %}
+    <p>{{ line }}</p>
+    {%- endfor %}
+  </section>
   <section class="oc-stack" aria-labelledby="judges">
     <h2 class="oc-text-section" id="judges">How often judges are right</h2>
     {%- if judges.is_empty() %}

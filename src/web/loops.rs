@@ -32,6 +32,7 @@ struct LoopsPage {
     on: bool,
     days: u32,
     loops: Vec<OneLoop>,
+    left_out: Vec<String>,
     judges: Vec<JudgeView>,
     cases: String,
     night: String,
@@ -165,7 +166,8 @@ async fn page(
     asked: Asked,
 ) -> Result<Page, OcError> {
     let timezone = &st.settings.timezone;
-    let Loops { on, days, loops, judges, cases, night, .. } = st.service.loops(&ctx.user).await.map_err(owners_only)?;
+    let Loops { on, days, loops, left_out, judges, cases, night, .. } =
+        st.service.loops(&ctx.user).await.map_err(owners_only)?;
     let last = |acted: &Acted| LastView {
         at: shown(acted.at, timezone, "%Y-%m-%d %H:%M"),
         what: visible(&acted.what),
@@ -182,6 +184,7 @@ async fn page(
         on,
         days,
         loops: loops.into_iter().map(|view| OneLoop { last: view.last.as_ref().map(last), view }).collect(),
+        left_out: left_out.into_iter().map(|one| one.told).collect(),
         judges,
         cases: cases.told(),
         night: night.told(timezone),

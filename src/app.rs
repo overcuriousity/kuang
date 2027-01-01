@@ -116,6 +116,7 @@ pub fn service(
         memory: settings.memory.clone(),
         skills: settings.skills.clone(),
         evolution: settings.evolution.clone(),
+        leave_out: settings.left_out(),
         search,
         events,
         redactor: redactor.clone(),
