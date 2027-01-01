@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE dream_nights SET drawn = NULL, place = 0, asked = 0, away = 0, why = NULL WHERE night = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "67d8dc0d21bc9096748c50352fc541d252acdf97868881c9ee4db6791d5db1b6"
+}

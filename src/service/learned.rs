@@ -5,6 +5,7 @@ use oc_kit::identity::users::User;
 use time::{Duration, OffsetDateTime};
 
 use super::{Service, ServiceParts, counted, unprocessable};
+use crate::dream::PhaseName;
 use crate::error::Error;
 use crate::memory::{embed, librarian, valid};
 use crate::store::changes::{Area, Change, Kind, MergedInto, Undone};
@@ -116,6 +117,10 @@ pub enum Touched {
     Task(Box<Task>, Option<String>),
     Source(Strictness),
     Threshold(Moved),
+    /// What a recipe is for, and why it is there.
+    Recipe(PhaseName, String),
+    /// What a dream expects.
+    Forecast(String),
     /// It was deleted so long ago that only its number is left.
     Gone(Kind, i64),
 }
@@ -410,6 +415,11 @@ impl Service {
                 Kind::Skill => store.skill_with_id(changed.item).await?.map_or(gone, Touched::Skill),
                 Kind::Source => Touched::Source(store.strictness_after(changed).await?),
                 Kind::Threshold => Touched::Threshold(store.threshold_after(changed).await?),
+                Kind::Recipe => {
+                    let (phase, why) = store.recipe_in_log(changed.item).await?;
+                    Touched::Recipe(phase, why)
+                }
+                Kind::Forecast => Touched::Forecast(store.forecast_text(changed.item).await?),
                 Kind::Task => match store.task(changed.item).await? {
                     Some(task) => Touched::Task(Box::new(task), text_before(changed)),
                     None => gone,

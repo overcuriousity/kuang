@@ -88,6 +88,7 @@ impl ThingView {
                 (format!("/skills/{text}#version-{item}"), format!("Skill {text}"), Html::default())
             }
             Kind::Source | Kind::Threshold => ("/memories#changes".to_owned(), text, Html::default()),
+            Kind::Recipe | Kind::Forecast => ("/loops".to_owned(), text, Html::default()),
         };
         Self { place, name, text, outside, why }
     }
@@ -137,6 +138,10 @@ impl Asked {
 
 async fn loops(State(st): State<AppState>, ctx: Ctx) -> Result<Page, OcError> {
     page(&st, &ctx, Html::default(), None, Asked::default()).await
+}
+
+pub(super) async fn refused(st: &AppState, ctx: &Ctx, status: StatusCode, why: Refused) -> Result<Response, OcError> {
+    Ok((status, page(st, ctx, Html::render(&why), None, Asked::default()).await?).into_response())
 }
 
 async fn undo(State(st): State<AppState>, ctx: Ctx, Fields(asked): Fields<Asked>) -> Result<Response, OcError> {

@@ -9,7 +9,7 @@ use sqlx::types::Json;
 use time::{OffsetDateTime, UtcOffset};
 use utoipa::ToSchema;
 
-use super::{Store, judges, memories, purged, skills, sources, tasks};
+use super::{Store, dreams, judges, memories, purged, skills, sources, tasks};
 use crate::error::Error;
 
 /// Who made something, and who changed it.
@@ -77,6 +77,10 @@ pub enum Kind {
     Source,
     /// From which probability on a yes of the decision model counts for a question.
     Threshold,
+    /// By which Kuang dreams.
+    Recipe,
+    /// What a dream expects.
+    Forecast,
 }
 
 impl Kind {
@@ -174,6 +178,8 @@ pub(super) async fn record(db: &mut SqliteConnection, change: NewChange, items: 
             Kind::Task => tasks::set_standing(db, *item, after).await?,
             Kind::Source => sources::set_standing(db, *item, after, now).await?,
             Kind::Threshold => judges::set_standing(db, *item, after, now).await?,
+            Kind::Recipe => dreams::set_recipe_standing(db, *item, after).await?,
+            Kind::Forecast => dreams::set_forecast_standing(db, *item, after).await?,
         }
         let (before, after) = (before.as_ref().map(Json), Json(after));
         sqlx::query!(
@@ -193,7 +199,7 @@ pub(super) async fn record(db: &mut SqliteConnection, change: NewChange, items: 
             Kind::Memory => memories::check_alone(db, changed).await?,
             Kind::Skill => skills::check_in_use(db, changed.item).await?,
             // Whatever takes one back that is in use changes its skill too.
-            Kind::Version | Kind::Task | Kind::Source | Kind::Threshold => {}
+            Kind::Version | Kind::Task | Kind::Source | Kind::Threshold | Kind::Recipe | Kind::Forecast => {}
         }
     }
     Ok(id)
@@ -210,6 +216,8 @@ pub enum Area {
     Tasks,
     /// From which probability on the decision model says yes.
     Checks,
+    /// How Kuang dreams and what it expects by that. The memories that it dreams are with the others.
+    Dreams,
 }
 
 impl Area {
@@ -219,6 +227,7 @@ impl Area {
             Self::Skills => &["skill", "version"],
             Self::Tasks => &["task"],
             Self::Checks => &["threshold"],
+            Self::Dreams => &["recipe", "forecast"],
         }
     }
 }
@@ -240,6 +249,7 @@ impl Change {
             Some(Kind::Memory | Kind::Source) => Area::Memories,
             Some(Kind::Task) => Area::Tasks,
             Some(Kind::Threshold) => Area::Checks,
+            Some(Kind::Recipe | Kind::Forecast) => Area::Dreams,
             Some(Kind::Skill | Kind::Version) | None => Area::Skills,
         }
     }
@@ -450,6 +460,8 @@ pub(super) async fn undo(
             Kind::Task => tasks::standing(db, item).await?,
             Kind::Source => sources::standing(db, item).await?,
             Kind::Threshold => judges::standing(db, item).await?,
+            Kind::Recipe => dreams::recipe_standing(db, item).await?,
+            Kind::Forecast => dreams::forecast_standing(db, item).await?,
         };
         if kind.has_steps()
             && let Some(last) = later_step(db, change, kind, item, before.as_ref(), &after).await?
@@ -474,12 +486,13 @@ pub(super) async fn undo(
             (Some(before), Kind::Skill) => skills::brought_back(db, item, before).await?,
             (Some(before), Kind::Version) => skills::version_brought_back(&before, &after)?,
             (Some(before), Kind::Task) => tasks::brought_back(&before, &after, &present)?,
-            (Some(before), Kind::Source | Kind::Threshold) => before,
+            (Some(before), Kind::Source | Kind::Threshold | Kind::Recipe | Kind::Forecast) => before,
             // No change of the log adds one of these.
             (None, Kind::Task | Kind::Source | Kind::Threshold) => return Err(Error::Impossible),
             (None, Kind::Memory) => memories::taken_back(&after)?,
             (None, Kind::Skill) => skills::taken_back()?,
             (None, Kind::Version) => skills::version_taken_back(&after)?,
+            (None, Kind::Recipe | Kind::Forecast) => dreams::taken_back(kind),
         };
         back.push(Changed { kind, item, before: Some(present), after: restored });
     }
@@ -510,7 +523,7 @@ fn is_in_place(kind: Kind, before: Option<&Value>, after: &Value, present: &Valu
     let was_rejected = match kind {
         Kind::Memory => memories::rejected_since(after, present)?,
         Kind::Version => skills::rejected_since(after, present)?,
-        Kind::Skill | Kind::Task | Kind::Source | Kind::Threshold => false,
+        Kind::Skill | Kind::Task | Kind::Source | Kind::Threshold | Kind::Recipe | Kind::Forecast => false,
     };
     Ok(present == after || was_rejected)
 }

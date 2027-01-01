@@ -20,6 +20,7 @@ use super::pairs::{PairParts, Pairs};
 use super::unjudged::{Unjudged, UnjudgedParts};
 use crate::background::looping::{Looping, guarded};
 use crate::config::Settings;
+use crate::dream::{DreamParts, Dreams};
 use crate::error::Error;
 use crate::evolution::cases::{CaseParts, Cases};
 use crate::evolution::causes::{CauseParts, Causes};
@@ -314,6 +315,15 @@ pub(crate) fn jobs(parts: &ServiceParts) -> Vec<Box<dyn AnyJob>> {
                     decider: parts.decider.clone(),
                     prompt: parts.prompts.merge.clone(),
                     redactor: parts.redactor.clone(),
+                })
+            }),
+            dreams: settings.dreams().then(|| {
+                Dreams::new(DreamParts {
+                    store: store.clone(),
+                    backends: parts.remembering.clone(),
+                    redactor: parts.redactor.clone(),
+                    phases: Vec::new(),
+                    requests: settings.evolution.dream_requests,
                 })
             }),
         })));

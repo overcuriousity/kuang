@@ -63,7 +63,7 @@ pub fn settings() -> Settings {
     (s.memory.harvest, s.memory.merge, s.skills.draft) = (false, false, false);
     // Chance would make every test about a prompt fail now and then.
     s.evolution.leave_out = LeaveOut::NOTHING;
-    (s.evolution.cases, s.evolution.housekeeping) = (false, false);
+    (s.evolution.cases, s.evolution.housekeeping, s.evolution.dreams) = (false, false, false);
     s
 }
 

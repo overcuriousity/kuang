@@ -1,0 +1,309 @@
+//! Dreaming: at night a model makes something new of what Kuang knows, and each time that is done by a recipe. What becomes of
+//! it decides later which recipes are used more.
+//!
+//! A phase collects the material and checks the answer, both by code. All else is the same for each of them and stands here:
+//! whose turn it is, the request, and saving what came of it.
+
+pub mod recipes;
+
+use std::borrow::Cow;
+use std::sync::Arc;
+
+use futures_util::future::BoxFuture;
+use jiff::civil::{Date, Time};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use time::OffsetDateTime;
+
+use self::recipes::Recipe;
+use crate::error::Error;
+use crate::evolution::odds::Random;
+use crate::evolution::rules::DREAM_AWAY;
+use crate::llm::Pool;
+use crate::memory::asking::{Answer, Asker, Question};
+use crate::memory::valid;
+use crate::store::Store;
+use crate::tools::redact::Redactor;
+
+/// For five sentences with what they are made from.
+const MAX_TOKENS: u32 = 1024;
+const TOO_LONG: &str = "What a dream is made from does not fit the model. Check context_size of its backend.";
+const NO_PHASES: &str = "Kuang did not dream, because it has no way to do that yet.";
+const NO_REQUESTS: &str = "Kuang did not dream, because app.evolution.dream_requests is 0.";
+const NO_RECIPES: &str = "Kuang did not dream, because no recipe is in use.";
+const AWAY: &str = "Kuang stopped dreaming, because no model answered.";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, sqlx::Type, Serialize, Deserialize)]
+#[sqlx(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
+pub enum PhaseName {
+    /// Finds what distant memories have in common.
+    Association,
+    /// Finds the rule behind similar ones.
+    Schema,
+    Prediction,
+    /// Proposes changes of Kuang's own setup.
+    WhatIf,
+}
+
+impl PhaseName {
+    pub(crate) fn in_words(self) -> &'static str {
+        match self {
+            Self::Association => "associations",
+            Self::Schema => "rules",
+            Self::Prediction => "predictions",
+            Self::WhatIf => "changes of the setup",
+        }
+    }
+}
+
+/// What a model is given for one dream.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Material {
+    /// The whole message.
+    pub text: String,
+    /// The form of the answer.
+    pub schema: Value,
+    /// The memories in it, in their order.
+    pub memories: Vec<i64>,
+    /// Something in it is marked as from outside.
+    pub outside: bool,
+}
+
+pub trait Phase: Send + Sync {
+    fn name(&self) -> PhaseName;
+
+    /// Nothing when there is not enough to dream about, with the reason as a sentence.
+    fn material(
+        &self,
+        recipe: &Recipe,
+        night: Date,
+    ) -> impl Future<Output = Result<Result<Material, String>, Error>> + Send;
+
+    /// Checks the answer and gives what may be saved.
+    fn read(&self, answer: &Value, material: &Material) -> Vec<Written>;
+}
+
+/// A [`Phase`] that can stand in a list with others.
+trait AnyPhase: Send + Sync {
+    fn name(&self) -> PhaseName;
+    fn material<'a>(
+        &'a self,
+        recipe: &'a Recipe,
+        night: Date,
+    ) -> BoxFuture<'a, Result<Result<Material, String>, Error>>;
+    fn read(&self, answer: &Value, material: &Material) -> Vec<Written>;
+}
+
+impl<P: Phase> AnyPhase for P {
+    fn name(&self) -> PhaseName {
+        Phase::name(self)
+    }
+
+    fn material<'a>(
+        &'a self,
+        recipe: &'a Recipe,
+        night: Date,
+    ) -> BoxFuture<'a, Result<Result<Material, String>, Error>> {
+        Box::pin(Phase::material(self, recipe, night))
+    }
+
+    fn read(&self, answer: &Value, material: &Material) -> Vec<Written> {
+        Phase::read(self, answer, material)
+    }
+}
+
+/// A phase with its prompt: the bundled one, or the file that the owner has put in its place.
+#[derive(Clone)]
+pub struct Registered {
+    phase: Arc<dyn AnyPhase>,
+    prompt: String,
+}
+
+impl Registered {
+    pub fn new(phase: impl Phase + 'static, prompt: impl Into<String>) -> Self {
+        Self { phase: Arc::new(phase), prompt: prompt.into() }
+    }
+}
+
+/// Something that a dream has written.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Written {
+    Memory {
+        text: String,
+        /// The memories that it is made from.
+        from: Vec<i64>,
+        outside: bool,
+    },
+    Forecast(Form),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Event {
+    /// The owner writes.
+    Message,
+    /// The owner writes something with one of the words.
+    Topic,
+}
+
+/// What is expected, in a form that code can check. Saved as JSON.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Form {
+    pub what: Event,
+    pub words: Vec<String>,
+    /// Such as `mon`.
+    pub weekdays: Vec<String>,
+    /// By the clock of the owner.
+    pub from: Time,
+    pub to: Time,
+    /// The same as a sentence.
+    pub text: String,
+}
+
+pub struct DreamParts {
+    pub store: Store,
+    pub backends: Pool,
+    pub redactor: Redactor,
+    pub phases: Vec<Registered>,
+    /// For one night.
+    pub requests: u32,
+}
+
+/// The last part of a night. It is done in steps of one request each, and can be dropped anywhere.
+pub struct Dreams {
+    parts: DreamParts,
+}
+
+/// What became of the next step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Went {
+    /// A model has answered, whether anything came of that or not.
+    Dreamt,
+    /// Nobody was asked, or there was no answer. There can be more.
+    Passed,
+    /// There is no more in this night, with the reason if there could have been.
+    Over(Option<String>),
+    /// As `Over`, but another try in this night can help.
+    Away(String),
+}
+
+impl Dreams {
+    pub fn new(parts: DreamParts) -> Self {
+        Self { parts }
+    }
+
+    /// Before a night that is done from its beginning once more. What it has asked counts all the same.
+    pub(crate) async fn begin_again(&self, night: &str) -> Result<(), Error> {
+        self.parts.store.dream_again(night).await
+    }
+
+    /// An error if no model is there, so that it is tried again after a pause.
+    pub(crate) async fn next(&self, night: &str, now: OffsetDateTime) -> Result<Went, Error> {
+        let DreamParts { store, phases, requests, .. } = &self.parts;
+        let over = |why: &str| Ok(Went::Over(Some(why.to_owned())));
+        if phases.is_empty() {
+            return over(NO_PHASES);
+        }
+        if *requests == 0 {
+            return over(NO_REQUESTS);
+        }
+        let date: Date = night.parse().map_err(|_| Error::Impossible)?;
+        let so_far = store.dream_night(night).await?;
+        if so_far.away >= DREAM_AWAY {
+            return Ok(Went::Away(AWAY.to_owned()));
+        }
+        let left = requests.saturating_sub(so_far.requests);
+        if left == 0 {
+            return Ok(Went::Over(None));
+        }
+        let Some(drawn) = so_far.drawn else {
+            let names: Vec<PhaseName> = phases.iter().map(|registered| registered.phase.name()).collect();
+            let recipes = store.recipes(&names, left).await?;
+            // What was asked before changes the draw, or a night that is done again would begin with the same ones.
+            let drawn = recipes.draw(date, &mut Random::seeded(&format!("{night} {}", so_far.requests)));
+            let drawn: Vec<i64> = drawn.iter().map(|recipe| recipe.id).collect();
+            if drawn.is_empty() {
+                return over(NO_RECIPES);
+            }
+            store.draw_dreams(night, &drawn).await?;
+            return Ok(Went::Passed);
+        };
+        let Some(id) = drawn.get(so_far.place) else { return Ok(Went::Over(so_far.why)) };
+        // It can have been replaced since it was drawn.
+        let in_use = store.recipe_in_use(*id).await?.and_then(|recipe| {
+            let registered = phases.iter().find(|registered| registered.phase.name() == recipe.phase)?;
+            Some((recipe, registered))
+        });
+        let Some((recipe, registered)) = in_use else {
+            store.pass_dream(night, None).await?;
+            return Ok(Went::Passed);
+        };
+        let material = match registered.phase.material(&recipe, date).await? {
+            Ok(material) => material,
+            Err(why) => {
+                tracing::info!(night, recipe = recipe.id, why, "there is nothing to dream about");
+                let why = format!("No {}: {why}", recipe.phase.in_words());
+                store.pass_dream(night, Some(&why)).await?;
+                return Ok(Went::Passed);
+            }
+        };
+        self.dream(night, &recipe, registered, &material, so_far.asked, now).await
+    }
+
+    async fn dream(
+        &self,
+        night: &str,
+        recipe: &Recipe,
+        Registered { phase, prompt }: &Registered,
+        material: &Material,
+        was_asked: bool,
+        now: OffsetDateTime,
+    ) -> Result<Went, Error> {
+        let DreamParts { store, backends, redactor, .. } = &self.parts;
+        let asker = Asker { backends: Cow::Borrowed(backends), redactor, too_long: TOO_LONG };
+        // The request before may have ended the server of the model, which would then cost this one in vain.
+        if was_asked && let Err(error) = asker.is_there().await {
+            return unless_too_often(store.miss_dream(night).await?, error);
+        }
+        store.begin_dream(night).await?;
+        let asked = Question {
+            system: &recipe.text(prompt),
+            text: material.text.clone(),
+            schema: &material.schema,
+            max_tokens: backends.longest_answer(MAX_TOKENS),
+            tried: false,
+        };
+        let Answer { object, backend, usage } = match asker.ask(asked).await? {
+            Ok(answer) => answer,
+            Err(failure) => {
+                let is_away = !asker.is_about_the_text(&failure.error).await;
+                let away = store.fail_dream(night, recipe.id, failure.backend.as_deref(), is_away, now).await?;
+                tracing::warn!(night, recipe = recipe.id, error = failure.sentence, is_away, "a dream has failed");
+                let gone = || unless_too_often(away, Error::Endpoint(failure.sentence));
+                return if is_away { gone() } else { Ok(Went::Passed) };
+            }
+        };
+        let written = object.map(|answer| phase.read(&answer, material)).unwrap_or_default();
+        let written: Vec<Written> = written.into_iter().filter_map(fit).collect();
+        let saved = store.save_dream(night, recipe.id, &backend, usage, &written, now).await?;
+        tracing::info!(night, recipe = recipe.id, saved, "Kuang has dreamt");
+        Ok(Went::Dreamt)
+    }
+}
+
+/// The error, after which it is tried again. Once that has happened too often in a row, the night has no more dreams.
+fn unless_too_often(away: u32, error: Error) -> Result<Went, Error> {
+    if away < DREAM_AWAY { Err(error) } else { Ok(Went::Away(AWAY.to_owned())) }
+}
+
+/// What can be a memory at all.
+fn fit(written: Written) -> Option<Written> {
+    match written {
+        Written::Memory { text, from, outside } => {
+            let text = valid::memory(&text).ok()?;
+            Some(Written::Memory { text, from, outside })
+        }
+        forecast @ Written::Forecast(_) => Some(forecast),
+    }
+}

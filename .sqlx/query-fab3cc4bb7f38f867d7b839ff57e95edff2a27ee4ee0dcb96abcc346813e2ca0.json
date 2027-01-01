@@ -1,0 +1,100 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT r.id AS \"id!\", r.phase AS \"phase: PhaseName\", r.settings AS \"settings: Json<RecipeSettings>\", r.prompt,\n                      r.parent, r.why,\n                      (SELECT COUNT(*) FROM dreams d JOIN dreamt w ON w.dream_id = d.id\n                       WHERE d.recipe_id = r.id AND w.useful = 1) AS \"useful!: u32\",\n                      (SELECT COUNT(*) FROM dreams d JOIN dreamt w ON w.dream_id = d.id\n                       WHERE d.recipe_id = r.id AND w.useful = 0) AS \"useless!: u32\"\n               FROM recipes r\n               WHERE r.state = 'active' AND r.phase IN (SELECT value FROM json_each(?)) ORDER BY r.id",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "recipes",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "phase: PhaseName",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "recipes",
+            "name": "phase"
+          }
+        }
+      },
+      {
+        "name": "settings: Json<RecipeSettings>",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "recipes",
+            "name": "settings"
+          }
+        }
+      },
+      {
+        "name": "prompt",
+        "ordinal": 3,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "recipes",
+            "name": "prompt"
+          }
+        }
+      },
+      {
+        "name": "parent",
+        "ordinal": 4,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "recipes",
+            "name": "parent"
+          }
+        }
+      },
+      {
+        "name": "why",
+        "ordinal": 5,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "recipes",
+            "name": "why"
+          }
+        }
+      },
+      {
+        "name": "useful!: u32",
+        "ordinal": 6,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "useless!: u32",
+        "ordinal": 7,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "fab3cc4bb7f38f867d7b839ff57e95edff2a27ee4ee0dcb96abcc346813e2ca0"
+}

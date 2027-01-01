@@ -11,6 +11,7 @@ use crate::channels::{Arrived, ChannelName, ChatKind};
 use crate::checks::has_threshold;
 use crate::error::Error;
 use crate::evolution::night::Window;
+use crate::evolution::rules::MOST_DREAM_REQUESTS;
 use crate::tools::defs::{RECALL, SEND_FILE, TOOL_NAMES};
 
 /// Also the API token prefix.
@@ -287,6 +288,11 @@ impl Settings {
         self.evolution.enabled && self.memory.enabled && self.decision.as_ref().is_some_and(|decision| decision.active)
     }
 
+    /// Dreams are judged by how the runs that use them went, so without that there are none.
+    pub(crate) fn dreams(&self) -> bool {
+        self.evolution.enabled && self.evolution.dreams
+    }
+
     /// Nothing is left out for a loop that does not run: an answer without what was learned costs something.
     pub fn left_out(&self) -> LeaveOut {
         let LeaveOut { each, source } = self.evolution.leave_out;
@@ -451,6 +457,10 @@ pub struct Evolution {
     pub enabled: bool,
     /// When the housekeeping is done, by the clock of `timezone`.
     pub night: Window,
+    /// Whether the housekeeping also dreams: a model makes something new of what Kuang knows.
+    pub dreams: bool,
+    /// How many requests the dreams of one night may take.
+    pub dream_requests: u32,
     /// Only tests, and work that is itself measured, take another value.
     #[serde(skip)]
     pub leave_out: LeaveOut,
@@ -485,6 +495,8 @@ impl Default for Evolution {
         Self {
             enabled: true,
             night: Window::default(),
+            dreams: true,
+            dream_requests: 12,
             leave_out: LeaveOut { each: 0.1, source: 0.05 },
             cases: true,
             housekeeping: true,
@@ -649,6 +661,9 @@ impl Settings {
                 "app.tools names {name}, which is not a tool; use one of {}.",
                 TOOL_NAMES.join(", ")
             ));
+        }
+        if self.evolution.dream_requests > MOST_DREAM_REQUESTS {
+            return refuse(format!("Set app.evolution.dream_requests to a number from 0 to {MOST_DREAM_REQUESTS}."));
         }
         self.validate_workers()
     }

@@ -800,6 +800,9 @@ impl Service {
         store.look_back(settings.looks_back()).await?;
         store.evolve(settings.evolution.enabled).await?;
         store.measure_judges(settings.measures_judges()).await?;
+        if settings.dreams() {
+            store.add_first_recipes(OffsetDateTime::now_utc()).await?;
+        }
         let open_threads = recover(store, engine.tools()).await?;
         self.librarian.get_or_init(|| {
             let jobs = librarian::jobs(&self.parts);

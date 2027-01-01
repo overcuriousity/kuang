@@ -1,0 +1,86 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT id AS \"id!\", phase AS \"phase: PhaseName\", settings AS \"settings: Json<RecipeSettings>\", prompt, parent, why\n               FROM recipes WHERE id = ? AND state = 'active'",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "recipes",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "phase: PhaseName",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "recipes",
+            "name": "phase"
+          }
+        }
+      },
+      {
+        "name": "settings: Json<RecipeSettings>",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "recipes",
+            "name": "settings"
+          }
+        }
+      },
+      {
+        "name": "prompt",
+        "ordinal": 3,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "recipes",
+            "name": "prompt"
+          }
+        }
+      },
+      {
+        "name": "parent",
+        "ordinal": 4,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "recipes",
+            "name": "parent"
+          }
+        }
+      },
+      {
+        "name": "why",
+        "ordinal": 5,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "recipes",
+            "name": "why"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true,
+      false
+    ]
+  },
+  "hash": "bda56ee5f1968711092dec7cac104aee0a3148ce63ca0b843ae2e1c6c20a0c2a"
+}

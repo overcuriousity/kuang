@@ -491,7 +491,7 @@ fn the_example_shows_the_settings_of_memory_and_skills_with_their_defaults() {
 fn the_example_shows_the_settings_of_the_night_with_their_defaults() {
     let app = &example()["app"];
     let keys: Vec<&str> = app["evolution"].as_table().unwrap().keys().map(String::as_str).collect();
-    assert_eq!(keys, ["enabled", "night"]);
+    assert_eq!(keys, ["dream_requests", "dreams", "enabled", "night"]);
     let shown: Settings = app.clone().try_into().unwrap();
     assert_eq!(shown.evolution, Settings::default().evolution);
 }
@@ -509,6 +509,17 @@ fn a_night_is_two_different_times_of_a_day() {
     // What only tests set is no setting.
     let toml = config("owner = \"alice\"", &format!("{BACKEND}[app.evolution]\nhousekeeping = false\n"));
     assert_refused(&toml, "housekeeping");
+}
+
+#[test]
+fn a_night_has_at_most_50_requests_for_dreams() {
+    let dir = tempdir();
+    let with = |settings: &str| config("owner = \"alice\"", &format!("{BACKEND}[app.evolution]\n{settings}\n"));
+    for fine in ["dreams = false", "dream_requests = 0", "dream_requests = 50"] {
+        assert!(run(dir.path(), &with(fine)).status.success(), "{fine}");
+    }
+    let sentence = "Set app.evolution.dream_requests to a number from 0 to 50.";
+    assert_refused(&with("dream_requests = 51"), sentence);
 }
 
 const MATRIX: &str = r#"

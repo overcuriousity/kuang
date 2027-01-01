@@ -141,7 +141,7 @@ impl Bench {
         (settings.memory.harvest, settings.memory.merge, settings.skills.draft) = (false, false, false);
         (settings.checks.learned, settings.checks.afterwards) = (false, false);
         (settings.evolution.leave_out, settings.evolution.cases) = (LeaveOut::NOTHING, false);
-        settings.evolution.housekeeping = false;
+        (settings.evolution.housekeeping, settings.evolution.dreams) = (false, false);
         let embedder =
             settings.memory.embeddings.as_ref().map(|one| Embedder::new(one, redactor.clone())).transpose()?;
         let hopeless = pool(&settings, &settings.roles.base)?

@@ -14,6 +14,7 @@ use tokio::time::Instant;
 
 use super::sweep::Workspace;
 use crate::background::when::{clock, local_time};
+use crate::dream::{Dreams, Went as Dreamt};
 use crate::engine::prompt::zoned;
 use crate::error::Error;
 use crate::files::Files;
@@ -125,12 +126,14 @@ enum Part {
     Inbox,
     Contents,
     Notes,
-    /// Last, because only this one can fail for long: it asks a model.
+    /// The last ones can fail for long, because they ask a model.
     Pairs,
+    /// After the pairs, so that nothing is made of two memories that say the same.
+    Dreams,
 }
 
 impl Part {
-    const ALL: [Self; 14] = [
+    const ALL: [Self; 15] = [
         Self::Questions,
         Self::Runs,
         Self::Checks,
@@ -145,6 +148,7 @@ impl Part {
         Self::Contents,
         Self::Notes,
         Self::Pairs,
+        Self::Dreams,
     ];
 
     /// As it stands in the table `nights`.
@@ -164,6 +168,7 @@ impl Part {
             Self::Contents => "contents",
             Self::Notes => "notes",
             Self::Pairs => "pairs",
+            Self::Dreams => "dreams",
         }
     }
 
@@ -194,6 +199,7 @@ pub(crate) fn in_words(name: &str) -> &str {
         "contents" => "Contents of files deleted",
         "notes" => "Notes of workers deleted",
         "pairs" => "Pairs of memories compared",
+        "dreams" => "Dreams",
         other => other,
     }
 }
@@ -205,6 +211,8 @@ pub struct NightReport {
     pub done: BTreeMap<&'static str, u64>,
     /// Those that are not done, in their order. None once nothing is due any more.
     pub left: Vec<&'static str>,
+    /// Why Kuang has dreamt less than it could have, if it has: sentences.
+    pub undreamt: Option<String>,
 }
 
 /// The nights that somebody asks for, for the housekeeping, which does them, and for those who wait. The clones are all
@@ -278,7 +286,7 @@ impl Nights {
         let asked = self.0.borrow();
         let at = asked.at.unwrap_or(Part::Questions);
         let left = Part::ALL.into_iter().skip_while(|part| *part != at).map(Part::name).collect();
-        NightReport { done: asked.done.clone(), left }
+        NightReport { done: asked.done.clone(), left, undreamt: None }
     }
 
     /// Whether one is wanted now, and whether it has begun.
@@ -305,13 +313,13 @@ impl Nights {
         self.0.send_if_modified(|asked| std::mem::take(&mut asked.woken))
     }
 
-    fn end(&self, left: Vec<&'static str>) {
+    fn end(&self, left: Vec<&'static str>, undreamt: Option<String>) {
         self.0.send_modify(|asked| {
             // It was planned before anybody asked, so what they asked for is still to come.
             if !asked.begun && asked.until.is_some_and(|until| until > Instant::now()) {
                 return;
             }
-            asked.last = NightReport { done: std::mem::take(&mut asked.done), left };
+            asked.last = NightReport { done: std::mem::take(&mut asked.done), left, undreamt };
             if !asked.keys.is_empty() {
                 asked.answered = (std::mem::take(&mut asked.keys), asked.last.clone());
             }
@@ -336,9 +344,11 @@ pub struct HousekeepingParts {
     pub retires: bool,
     /// Nothing if no memories are merged.
     pub pairs: Option<Pairs>,
+    /// Nothing if Kuang does not dream.
+    pub dreams: Option<Dreams>,
 }
 
-/// Deletes what was kept for long enough, and looks through the memories. A night in which the server was off is made up
+/// Deletes what was kept for long enough, looks through the memories, and dreams. A night in which the server was off is made up
 /// once it is quiet, but the first one of all only after some days.
 pub struct Housekeeping {
     parts: HousekeepingParts,
@@ -348,6 +358,15 @@ pub struct Housekeeping {
     names: Mutex<Option<(Part, VecDeque<String>)>>,
     /// Whether some are left for another night.
     pairs_wait: AtomicBool,
+    dreams_ended: Mutex<DreamsEnded>,
+}
+
+/// How the dreaming of the last night has ended.
+#[derive(Default)]
+struct DreamsEnded {
+    /// Another try can help.
+    waits: bool,
+    why: Option<String>,
 }
 
 enum Step {
@@ -367,6 +386,7 @@ impl Housekeeping {
             planned: Planned::default(),
             names: Mutex::default(),
             pairs_wait: AtomicBool::default(),
+            dreams_ended: Mutex::default(),
         }
     }
 
@@ -402,6 +422,9 @@ impl Housekeeping {
             if let Some(pairs) = &self.parts.pairs {
                 pairs.begin_again().await;
             }
+            if let Some(dreams) = &self.parts.dreams {
+                dreams.begin_again(&night.day).await?;
+            }
             nights.begin();
         }
         Ok(Step::Do(night.day, part.unwrap_or(Part::Questions)))
@@ -436,6 +459,23 @@ impl Housekeeping {
                     return Ok(Some(0));
                 }
                 usize::from(went == Went::Asked)
+            }
+            Part::Dreams => {
+                let went = match &self.parts.dreams {
+                    Some(dreams) => dreams.next(day, now).await?,
+                    None => Dreamt::Over(None),
+                };
+                let (waits, why) = match went {
+                    Dreamt::Dreamt => return Ok(Some(1)),
+                    Dreamt::Passed => return Ok(Some(0)),
+                    Dreamt::Over(why) => (false, why),
+                    Dreamt::Away(why) => (true, Some(why)),
+                };
+                if let Some(why) = &why {
+                    tracing::info!(day, why, "this night has no more dreams");
+                }
+                *self.dreams_ended.lock().await = DreamsEnded { waits, why };
+                return Ok(None);
             }
             Part::Inbox | Part::Contents | Part::Notes => return self.sweep(part, now).await,
         };
@@ -500,7 +540,7 @@ impl Job for Housekeeping {
                 store.night_at(&day, Part::Questions.name()).await?;
                 store.end_night(&day, now).await?;
                 nights.begin();
-                nights.end(Part::ALL.into_iter().map(Part::name).collect());
+                nights.end(Part::ALL.into_iter().map(Part::name).collect(), None);
                 tracing::warn!(
                     day,
                     "nothing is known of the last 30 days, so the clock may be wrong: nothing is deleted until the next night"
@@ -529,8 +569,10 @@ impl Job for Housekeeping {
                 }
                 None => {
                     store.end_night(&day, now).await?;
-                    let left = self.pairs_wait.load(Ordering::Relaxed).then_some(Part::Pairs.name());
-                    nights.end(left.into_iter().collect());
+                    let DreamsEnded { waits, why } = std::mem::take(&mut *self.dreams_ended.lock().await);
+                    let left = [(Part::Pairs, self.pairs_wait.load(Ordering::Relaxed)), (Part::Dreams, waits)];
+                    nights
+                        .end(left.into_iter().filter(|(_, waits)| *waits).map(|(part, _)| part.name()).collect(), why);
                     tracing::info!(day, "the housekeeping of this night is done");
                     return Ok(Did::Something);
                 }

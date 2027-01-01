@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE dream_nights SET place = place + 1, asked = 0,\n                    why = CASE WHEN ?1 IS NULL OR instr(COALESCE(why, ''), ?1) THEN why ELSE COALESCE(why || ' ', '') || ?1 END\n             WHERE night = ?2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "c7cd1cd47e8cc39a6dc67007650bf82ef3bbd4d73633b1c8d9a323f72057be90"
+}

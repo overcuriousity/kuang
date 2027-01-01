@@ -1,0 +1,86 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT drawn AS \"drawn: Json<Vec<i64>>\", place, asked AS \"asked: bool\", requests AS \"requests: u32\",\n                      away AS \"away: u32\", why\n               FROM dream_nights WHERE night = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "drawn: Json<Vec<i64>>",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "dream_nights",
+            "name": "drawn"
+          }
+        }
+      },
+      {
+        "name": "place",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "dream_nights",
+            "name": "place"
+          }
+        }
+      },
+      {
+        "name": "asked: bool",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "dream_nights",
+            "name": "asked"
+          }
+        }
+      },
+      {
+        "name": "requests: u32",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "dream_nights",
+            "name": "requests"
+          }
+        }
+      },
+      {
+        "name": "away: u32",
+        "ordinal": 4,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "dream_nights",
+            "name": "away"
+          }
+        }
+      },
+      {
+        "name": "why",
+        "ordinal": 5,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "dream_nights",
+            "name": "why"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      true,
+      false,
+      false,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "c2185b9dd9374c75fdcebf55b69afb714eb7bad918d3e3b8dc98793809080d1e"
+}

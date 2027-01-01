@@ -112,6 +112,7 @@ impl Bench {
             nights: Nights::default(),
             retires: true,
             pairs: Some(Pairs::new(pairs)),
+            dreams: None,
         })
     }
 

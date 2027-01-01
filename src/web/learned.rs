@@ -12,7 +12,7 @@ use oc_kit::trash::UNDO_MS;
 use oc_kit::ui::{Html, HxAttrs, Icon, Select};
 
 use super::turn::visible;
-use super::{Ctx, Id, checks, memories, owners_only, skills, tasks};
+use super::{Ctx, Id, checks, loops, memories, owners_only, skills, tasks};
 use crate::engine::prompt::shown;
 use crate::service::learned::{Logged, MergeBehind, Touched};
 use crate::state::AppState;
@@ -94,6 +94,7 @@ fn address(area: Area) -> &'static str {
         Area::Skills => "/skills",
         Area::Tasks => "/tasks",
         Area::Checks => "/checks",
+        Area::Dreams => "/loops",
     }
 }
 
@@ -164,6 +165,20 @@ fn touched(items: Vec<Touched>, by: Option<i64>) -> Vec<ItemView> {
             before: None,
             outside: None,
         },
+        Touched::Recipe(phase, why) => ItemView {
+            place: Some("/loops".to_owned()),
+            name: format!("How it dreams of {}", phase.in_words()),
+            text: visible(&one_line(&why)),
+            before: None,
+            outside: None,
+        },
+        Touched::Forecast(text) => ItemView {
+            place: Some("/loops".to_owned()),
+            name: "What it expects".to_owned(),
+            text: visible(&one_line(&text)),
+            before: None,
+            outside: None,
+        },
         Touched::Gone(kind, item) => ItemView {
             place: None,
             name: gone(kind, item),
@@ -205,6 +220,7 @@ fn gone(kind: Kind, item: i64) -> String {
     match kind {
         Kind::Memory => format!("Memory {item}"),
         Kind::Task => format!("Task {item}"),
+        Kind::Recipe | Kind::Forecast => "A dream".to_owned(),
         Kind::Skill | Kind::Version | Kind::Source | Kind::Threshold => "A skill".to_owned(),
     }
 }
@@ -430,6 +446,7 @@ async fn after_undo(
         Area::Skills => skills::refused(st, ctx, status, refused).await,
         Area::Tasks => tasks::refused(st, ctx, status, refused).await,
         Area::Checks => checks::refused(st, ctx, status, refused).await,
+        Area::Dreams => loops::refused(st, ctx, status, refused).await,
     }
 }
 

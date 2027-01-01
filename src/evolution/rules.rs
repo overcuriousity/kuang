@@ -1,6 +1,8 @@
 //! When a loop acts. The starting values that decide this stand here, as data, so that saved ones can take their place.
 //! Those of what is measured, such as how many runs are asked about on a day, stand with what measures it.
 
+use std::ops::RangeInclusive;
+
 use serde::Serialize;
 
 use super::odds::{Counts, Rates, at_least, below, line_seen};
@@ -180,6 +182,26 @@ pub const JUDGE_GOOD_AGAIN: f64 = 0.65;
 /// The owner has to mark so many of the checks with a yes, and as many of the others, or the marks say nothing of how good
 /// a judge is.
 pub const JUDGE_MARKED_EACH: u32 = 5;
+
+/// A night has at most so many requests for dreams, whatever the settings say.
+pub const MOST_DREAM_REQUESTS: u32 = 50;
+
+/// A recipe is drawn as if it had written so much that was of use and so much that was not before its first dream, because
+/// most dreams are of none.
+pub const DREAM_BEFORE: (u32, u32) = (1, 3);
+
+/// A phase without a request for so many nights goes first.
+pub const DREAM_NIGHTS: i32 = 7;
+
+/// After so many tries in a row in which no model was there, a night has no more dreams.
+pub const DREAM_AWAY: u32 = 3;
+
+/// Between these the numbers of a recipe lie.
+pub const DREAM_SEEDS: RangeInclusive<u32> = 4..=12;
+pub const DREAM_LOW: RangeInclusive<f64> = 0.0..=0.9;
+pub const DREAM_HIGH: RangeInclusive<f64> = 0.1..=1.0;
+pub const DREAM_MOST: RangeInclusive<u32> = 1..=5;
+pub const DREAM_DAYS_BACK: RangeInclusive<u32> = 7..=90;
 
 #[cfg(test)]
 mod tests {

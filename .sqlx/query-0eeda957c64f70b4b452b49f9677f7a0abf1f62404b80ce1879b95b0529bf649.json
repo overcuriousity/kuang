@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT OR IGNORE INTO dreamt_from (dream_id, memory_id) VALUES (?, ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "0eeda957c64f70b4b452b49f9677f7a0abf1f62404b80ce1879b95b0529bf649"
+}

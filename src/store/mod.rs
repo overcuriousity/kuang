@@ -10,6 +10,7 @@ mod clean_files;
 mod collect;
 pub mod decisions;
 pub mod drafts;
+mod dreams;
 mod effects;
 mod failing;
 mod files;

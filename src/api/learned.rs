@@ -378,6 +378,10 @@ impl From<Touched> for ItemView {
                 Self { text: Some(strictness.told()), ..of(Kind::Source, Some(strictness.source), false, None) }
             }
             Touched::Threshold(moved) => Self { text: Some(moved.told()), ..of(Kind::Threshold, None, false, None) },
+            Touched::Recipe(_, why) => Self { text: Some(why), ..of(Kind::Recipe, None, false, None) },
+            Touched::Forecast(text) => {
+                Self { text: Some(text), ..of(Kind::Forecast, Some(Source::Dream), false, None) }
+            }
             Touched::Task(task, before) => Self {
                 task: Some(task.id),
                 before,

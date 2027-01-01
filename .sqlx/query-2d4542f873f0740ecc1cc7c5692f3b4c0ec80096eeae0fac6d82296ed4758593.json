@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT state AS \"state: RecipeState\" FROM recipes WHERE id = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "state: RecipeState",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "recipes",
+            "name": "state"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "2d4542f873f0740ecc1cc7c5692f3b4c0ec80096eeae0fac6d82296ed4758593"
+}

@@ -139,6 +139,8 @@ passkeys = true
 #                                # no memory, skill or task is changed because of how runs went; what was changed so far stays
 # night = "01:00-06:00"          # when Kuang deletes what is too old, by app.timezone; a missed night is made up once no chat was
 #                                # used for an hour. This is also done with enabled = false
+# dreams = true                  # dream after that, if enabled: make something new of what Kuang knows, with the model of roles.memory
+# dream_requests = 12            # 0 to 50; requests to that model in one night at most
 
 # Matrix: write to Kuang from any client. Whoever is in none of the lists gets no answer.
 # [app.matrix]

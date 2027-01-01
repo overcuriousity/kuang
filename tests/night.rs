@@ -42,6 +42,7 @@ fn job_with(f: &Fixture, window: &str, timezone: &str) -> Housekeeping {
         nights: Nights::default(),
         retires: true,
         pairs: None,
+        dreams: None,
     })
 }
 
@@ -1049,13 +1050,13 @@ async fn a_night_by_hand_does_all_that_is_due_whatever_the_clock_says() {
         // Also when the last night was done already.
         old_file(&a).await;
         let before = files_left(&a).await;
-        let NightReport { done, left } = a.st.service.night(&user).await.unwrap();
+        let NightReport { done, left, .. } = a.st.service.night(&user).await.unwrap();
         assert_eq!(left, Vec::<&str>::new());
         let gone = u64::try_from(before - files_left(&a).await).unwrap();
         assert!(gone > 0);
         assert_eq!(done.get("files"), Some(&gone), "{done:?}");
     }
-    let NightReport { done, left } = a.st.service.night(&user).await.unwrap();
+    let NightReport { done, left, .. } = a.st.service.night(&user).await.unwrap();
     assert!(done.is_empty() && left.is_empty(), "{done:?} {left:?}");
     a.st.service.shutdown().await;
 }
@@ -1068,8 +1069,8 @@ async fn a_night_by_hand_after_a_gap_leaves_all() {
     sqlx::query(sql).bind(now() - Duration::days(31)).execute(&a.st.pool).await.unwrap();
     old_file(&a).await;
     a.st.service.resume().await.unwrap();
-    let NightReport { done, left } = a.st.service.night(&user).await.unwrap();
-    assert!(done.is_empty() && left.len() == 14, "{done:?} {left:?}");
+    let NightReport { done, left, .. } = a.st.service.night(&user).await.unwrap();
+    assert!(done.is_empty() && left.len() == 15, "{done:?} {left:?}");
     assert_eq!(files_left(&a).await, 2);
     a.st.service.shutdown().await;
 }
@@ -1153,7 +1154,7 @@ async fn a_night_by_hand_begins_with_the_first_part_also_in_an_open_night() {
         .execute(&a.st.pool)
         .await
         .unwrap();
-    let NightReport { done, left } = a.st.service.night(&user).await.unwrap();
+    let NightReport { done, left, .. } = a.st.service.night(&user).await.unwrap();
     assert!(done.contains_key("files") && left.is_empty(), "{done:?} {left:?}");
     a.st.service.shutdown().await;
 }
@@ -1233,7 +1234,7 @@ async fn a_night_by_hand_says_that_there_are_more_pairs_than_one_night_asks_abou
     a.st.service.resume().await.unwrap();
     let user = users::by_username(&a.st.pool, "alice").await.unwrap().unwrap();
     for pairs in [Some(&50), None] {
-        let NightReport { done, left } = a.st.service.night(&user).await.unwrap();
+        let NightReport { done, left, .. } = a.st.service.night(&user).await.unwrap();
         assert_eq!((done.get("pairs"), left), (pairs, vec!["pairs"]));
     }
     a.st.service.shutdown().await;
