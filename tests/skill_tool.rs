@@ -444,7 +444,7 @@ async fn the_list_has_the_rate_from_three_verdicts_on_and_is_sorted_by_name() {
         f.server.reply(calls(&[(TOOL, read("backup"))]));
         f.server.reply(Reply::Text("Done.".into()));
         f.ask("Save it.").await;
-        assert!(f.store.store.rate_last_run(f.thread, verdict).await.unwrap());
+        assert_eq!(f.store.store.rate_last_run(f.thread, verdict).await.unwrap(), kuang::store::Rating::Noted);
     };
     judged(Verdict::Met).await;
     judged(Verdict::NotMet).await;

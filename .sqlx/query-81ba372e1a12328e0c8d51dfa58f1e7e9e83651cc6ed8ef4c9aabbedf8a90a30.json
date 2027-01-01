@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT EXISTS (\n                 SELECT 1 FROM runs n LEFT JOIN runs r ON r.id = ?2 WHERE n.thread_id = ?1 AND n.kind = 'notice' AND n.id > ?2\n                 AND COALESCE(\n                   (SELECT MAX(id) FROM messages WHERE run_id = r.id AND role = 'assistant' AND tool_calls IS NULL)\n                     < (SELECT MAX(id) FROM messages WHERE run_id = n.id),\n                   julianday(r.ended_at) <= julianday(n.ended_at), 1)) AS \"is_notice!: bool\"",
+  "describe": {
+    "columns": [
+      {
+        "name": "is_notice!: bool",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "81ba372e1a12328e0c8d51dfa58f1e7e9e83651cc6ed8ef4c9aabbedf8a90a30"
+}

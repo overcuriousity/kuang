@@ -440,7 +440,7 @@ async fn a_mark_on_a_chat_answer_leaves_its_verdict_alone() {
     let f = fixture().await;
     f.checked(vec![check(Question::ClaimedTask, CheckAnswer::Yes)]).await;
     assert!(f.t.store.end_run(f.chat.id, RunStatus::Done, None).await.unwrap());
-    assert!(f.t.store.rate_last_run(f.thread, Verdict::Met).await.unwrap());
+    assert_eq!(f.t.store.rate_last_run(f.thread, Verdict::Met).await.unwrap(), kuang::store::Rating::Noted);
     let id = f.listed(None, OnlyChecks::All).await[0];
 
     assert!(f.t.store.mark_check(f.t.user, id, Some(CheckAnswer::No)).await.unwrap());

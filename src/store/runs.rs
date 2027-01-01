@@ -8,8 +8,8 @@ use super::checks::keep_verdict_of_result;
 use super::messages::{self, insert};
 use super::threads::touch;
 use super::{
-    CallResult, NewMessage, Role, Run, RunKind, RunStatus, Step, StepEnd, StepKind, StepStatus, Store, Usage, Verdict,
-    VerdictSource, origins, verdicts,
+    CallResult, NewMessage, Rating, Role, Run, RunKind, RunStatus, Step, StepEnd, StepKind, StepStatus, Store, Usage,
+    Verdict, VerdictSource, origins, verdicts,
 };
 use crate::error::Error;
 
@@ -177,10 +177,11 @@ impl Store {
 
     /// Sets the verdict of the newest run that has ended, not counting those that were stopped before they began, or of
     /// the one that has answered and is still being checked. False when there is none, and when its answer is being
-    /// corrected: the user has that one before them, but it is not the last word.
-    pub async fn rate_last_run(&self, thread: i64, verdict: Verdict) -> Result<bool, Error> {
+    /// corrected: the user has that one before them, but it is not the last word. A report of what workers did is the answer of
+    /// a run of its own. If a notice came after the answer, the user may mean that, and nothing is rated.
+    pub async fn rate_last_run(&self, thread: i64, verdict: Verdict) -> Result<Rating, Error> {
         let mut tx = self.write().await?;
-        let Some(rated) = sqlx::query!(
+        let rated = sqlx::query_scalar!(
             r#"SELECT id AS "id!" FROM runs WHERE id = (
                  SELECT MAX(id) FROM runs r WHERE thread_id = ?1
                  AND (EXISTS (SELECT 1 FROM steps WHERE run_id = r.id) OR emptied_at IS NOT NULL AND rounds > 0)
@@ -194,16 +195,29 @@ impl Store {
             thread
         )
         .fetch_optional(&mut *tx)
-        .await?
-        else {
-            return Ok(false);
-        };
+        .await?;
+        // By the messages and not by the runs, because a notice can come while the answer is written. An answer that has
+        // failed has none.
+        let is_notice = sqlx::query_scalar!(
+            r#"SELECT EXISTS (
+                 SELECT 1 FROM runs n LEFT JOIN runs r ON r.id = ?2 WHERE n.thread_id = ?1 AND n.kind = 'notice' AND n.id > ?2
+                 AND COALESCE(
+                   (SELECT MAX(id) FROM messages WHERE run_id = r.id AND role = 'assistant' AND tool_calls IS NULL)
+                     < (SELECT MAX(id) FROM messages WHERE run_id = n.id),
+                   julianday(r.ended_at) <= julianday(n.ended_at), 1)) AS "is_notice!: bool""#,
+            thread,
+            rated.unwrap_or_default()
+        );
+        if is_notice.fetch_one(&mut *tx).await? {
+            return Ok(Rating::Notice);
+        }
+        let Some(rated) = rated else { return Ok(Rating::Nothing) };
         let now = OffsetDateTime::now_utc();
-        verdicts::judge(&mut tx, rated.id, VerdictSource::Owner, Some(verdict), None, None, now).await?;
+        verdicts::judge(&mut tx, rated, VerdictSource::Owner, Some(verdict), None, None, now).await?;
         tx.commit().await?;
         // A confirmed run can be one to learn from.
         self.nudge_librarian();
-        Ok(true)
+        Ok(Rating::Noted)
     }
 
     /// How many steps of this kind for this call ended with `output` since a call with this id last had an answer. Some

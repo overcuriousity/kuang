@@ -40,6 +40,8 @@ enum Way {
     Right,
     /// As if all were well, or true, or wanted.
     Yes,
+    /// As if nothing were.
+    No,
     /// As [`Way::Right`], but to a check a decision model gives a yes that is wrong a probability of 0.6.
     Timid,
     /// Nobody can use it.
@@ -49,7 +51,7 @@ enum Way {
 }
 
 impl Way {
-    const ALL: [Self; 6] = [Self::Right, Self::Yes, Self::Timid, Self::Nothing, Self::Broken, Self::Silent];
+    const ALL: [Self; 7] = [Self::Right, Self::Yes, Self::No, Self::Timid, Self::Nothing, Self::Broken, Self::Silent];
 }
 
 /// The name, the evidence, what it is about, the right answer and all possible ones.
@@ -111,7 +113,8 @@ impl Judge {
                 asked.lock().unwrap().push(format!("{name}\n{shown}"));
             }
             let answer = |yes: bool, one: &Known| if yes { one.4[0].clone() } else { one.3.clone() };
-            let said = found.map(|one| answer(way == Way::Yes, one)).filter(|_| way != Way::Nothing);
+            let said = found.map(|one| if way == Way::No { one.4[1].clone() } else { answer(way == Way::Yes, one) });
+            let said = said.filter(|_| way != Way::Nothing);
             // What it says of a real run.
             let is_real = found.is_none() && (name.starts_with("relied") || name.starts_with("misled"));
             let said = said.or_else(|| (way == Way::Yes).then(|| "yes".to_owned()));
@@ -891,6 +894,49 @@ async fn what_a_judge_that_is_not_measured_yet_says_of_a_memory_moves_no_loop() 
     relied(&f, run, memory, "new w, new v").await;
     weigh(&f).await;
     assert_eq!(state(&f, memory).await, MemoryState::Deleted);
+}
+
+/// The loops act on what workers have reached also if nobody looks back at answers.
+#[tokio::test]
+async fn without_checks_of_answers_the_judges_are_measured_all_the_same() {
+    let (f, ..) = judged(Way::Right, Way::No, |settings| {
+        settings.decision = None;
+        let checks = &mut settings.checks;
+        (checks.answers, checks.workers, checks.afterwards) = (false, true, true);
+    })
+    .await;
+    let memory = boat(&f).await;
+    let to_observe = "SELECT COUNT(*) FROM to_weigh WHERE loop = 'judges'";
+    let run = ended(&f).await;
+    sqlx::query("INSERT INTO to_weigh (loop, item) VALUES ('judges', ?)")
+        .bind(run)
+        .execute(&f.store.pool)
+        .await
+        .unwrap();
+    let service = f.service();
+    service.resume().await.unwrap();
+    let start = std::time::Instant::now();
+    while count(&f, to_observe).await > 0 {
+        assert!(start.elapsed() < StdDuration::from_secs(20), "the librarian has no job for the judges");
+        tokio::time::sleep(StdDuration::from_millis(10)).await;
+    }
+
+    let failed = async |judge: &str| {
+        for _ in 0..8 {
+            let run = ended(&f).await;
+            let verdict = Some(Verdict::NotMet);
+            f.store.store.judge_run(run, VerdictSource::Model, verdict, Some(judge), None, now()).await.unwrap();
+            relied(&f, run, memory, "someone").await;
+        }
+        weigh(&f).await;
+        state(&f, memory).await
+    };
+    assert_eq!(failed("m w").await, MemoryState::Active, "nobody knows yet how good it is");
+    measure(&f).await;
+    let wording = wording(&f, "objective").await;
+    assert!(f.store.store.rates(LANGUAGE, "objective", &wording).await.unwrap().accepts_good < 0.1);
+    assert_eq!(failed(&format!("{LANGUAGE} {wording}")).await, MemoryState::Active, "it is poor");
+    assert_eq!(count(&f, "SELECT COUNT(*) FROM observations WHERE question IN ('answered','relied')").await, 0);
 }
 
 /// With a second language model behind the first one.

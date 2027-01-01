@@ -146,6 +146,16 @@ pub struct Thread {
     pub updated_at: OffsetDateTime,
 }
 
+/// What came of a word of the user about the last answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rating {
+    Noted,
+    /// No answer is there yet.
+    Nothing,
+    /// A notice came last, which is no answer.
+    Notice,
+}
+
 #[derive(Debug, Clone)]
 pub struct Run {
     pub id: i64,

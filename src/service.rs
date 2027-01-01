@@ -35,9 +35,9 @@ use crate::store::counted;
 use crate::store::index::IndexStatus;
 use crate::store::{
     Answer, Asker, Check, CheckAnswer, CheckCount, CheckFilter, Flag, Found, KeptFile, Known, Message, NOTHING_TO_STOP,
-    NewMessage, Origin, Received, Role, Run, RunStatus, Setting, SettingName, Step, StepStatus, Stopping, Store, Task,
-    TaskFilter, TaskStatus, Thread, ThreadSettings, Turn, Verdict, Which, Worker, Workflow, answer, final_answer,
-    first_answer_stands,
+    NewMessage, Origin, Rating, Received, Role, Run, RunStatus, Setting, SettingName, Step, StepStatus, Stopping,
+    Store, Task, TaskFilter, TaskStatus, Thread, ThreadSettings, Turn, Verdict, Which, Worker, Workflow, answer,
+    final_answer, first_answer_stands,
 };
 use crate::tools::path::{DECLINED, Envelope, marked};
 use crate::tools::redact::Redactor;
@@ -798,7 +798,7 @@ impl Service {
     pub async fn resume(&self) -> Result<(), Error> {
         let ServiceParts { store, engine, runner, settings, .. } = &*self.parts;
         store.look_back(settings.looks_back()).await?;
-        store.measure_judges(settings.looks_back()).await?;
+        store.measure_judges(settings.measures_judges()).await?;
         let open_threads = recover(store, engine.tools()).await?;
         self.librarian.get_or_init(|| {
             let jobs = librarian::jobs(&self.parts);
@@ -1032,13 +1032,13 @@ impl Service {
     }
 
     async fn rate(&self, thread: i64, verdict: Verdict) -> Result<&'static str, Error> {
-        if !self.parts.store.rate_last_run(thread, verdict).await? {
-            return Ok("There is no finished answer to rate yet.");
-        }
-        Ok(if verdict == Verdict::Met {
-            "Noted: the last answer was right."
-        } else {
-            "Noted: the last answer was wrong."
+        Ok(match self.parts.store.rate_last_run(thread, verdict).await? {
+            Rating::Nothing => "There is no finished answer to rate yet.",
+            Rating::Notice => {
+                "The last message was no answer but a notice from the system, so there is nothing to rate."
+            }
+            Rating::Noted if verdict == Verdict::Met => "Noted: the last answer was right.",
+            Rating::Noted => "Noted: the last answer was wrong.",
         })
     }
 }

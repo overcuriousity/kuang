@@ -781,7 +781,7 @@ async fn a_chat_that_was_rated_good_teaches_as_a_worker_does() {
     b.three_calls(run).await;
     b.t.store.end_run(run, kuang::store::RunStatus::Done, None).await.unwrap();
     assert_eq!(b.finish_at(OffsetDateTime::now_utc()).await, 0);
-    assert!(b.t.store.rate_last_run(thread, Verdict::Met).await.unwrap());
+    assert_eq!(b.t.store.rate_last_run(thread, Verdict::Met).await.unwrap(), kuang::store::Rating::Noted);
     assert_eq!(b.finish_at(OffsetDateTime::now_utc()).await, 1);
     assert!(b.read().contains(SAVES[0]));
 }
@@ -1780,7 +1780,7 @@ async fn the_server_writes_skills_only_if_it_is_to() {
             f.store.store.end_run(run, kuang::store::RunStatus::Done, None).await.unwrap();
             // Long enough for what the end of the run has woken. After this only the verdict wakes the librarian.
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-            assert!(f.store.store.rate_last_run(f.thread, Verdict::Met).await.unwrap());
+            assert_eq!(f.store.store.rate_last_run(f.thread, Verdict::Met).await.unwrap(), kuang::store::Rating::Noted);
         }
         let count = async |sql| sqlx::query_scalar::<_, i64>(sql).fetch_one(&f.store.pool).await.unwrap();
         let wanted = enabled && draft;

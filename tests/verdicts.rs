@@ -192,10 +192,10 @@ async fn good_and_bad_are_the_word_of_the_owner() {
         t.store.judge_run(run, VerdictSource::Model, Some(verdict), Some("m w"), None, NOW).await.unwrap()
     };
     model(Verdict::NotMet).await;
-    assert!(t.store.rate_last_run(thread, Verdict::Met).await.unwrap());
+    assert_eq!(t.store.rate_last_run(thread, Verdict::Met).await.unwrap(), kuang::store::Rating::Noted);
     assert_eq!(counts(&t, run).await, (Verdict::Met, Some(VerdictSource::Owner)));
     assert_eq!(model(Verdict::Blocked).await, Verdict::Met);
-    assert!(t.store.rate_last_run(thread, Verdict::NotMet).await.unwrap());
+    assert_eq!(t.store.rate_last_run(thread, Verdict::NotMet).await.unwrap(), kuang::store::Rating::Noted);
     assert_eq!(rows(&t, run).await, [row("model", "blocked", Some("m w")), row("owner", "not_met", None)]);
     assert_eq!(counts(&t, run).await, (Verdict::NotMet, Some(VerdictSource::Owner)));
 }
@@ -289,7 +289,7 @@ async fn the_reason_of_the_judge_is_shown_only_with_a_verdict_that_agrees_with_i
 async fn what_was_said_of_an_answer_that_is_replaced_does_not_come_back() {
     let t = store().await;
     let (thread, run) = answered(&t).await;
-    assert!(t.store.rate_last_run(thread, Verdict::Met).await.unwrap());
+    assert_eq!(t.store.rate_last_run(thread, Verdict::Met).await.unwrap(), kuang::store::Rating::Noted);
     assert!(t.store.end_run(run, RunStatus::Failed, None).await.unwrap());
     assert_eq!((rows(&t, run).await, counts(&t, run).await), (vec![], (Verdict::Unknown, None)));
     assert_eq!(fired(&t).await, 0);

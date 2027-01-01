@@ -10,7 +10,7 @@ use kuang::evolution::night::Window;
 use kuang::memory::librarian::{Did, Job};
 use kuang::store::Origin;
 use serde_json::json;
-use support::engine::{Fixture, engine};
+use support::engine::{Fixture, engine, reply};
 use support::model_server::Reply;
 use time::macros::datetime;
 use time::{Duration, OffsetDateTime};
@@ -84,6 +84,19 @@ async fn it_is_told_once_a_day_in_the_chat_that_was_used_last() {
 }
 
 #[tokio::test]
+async fn good_and_bad_after_it_rate_nothing() {
+    let f = engine().await;
+    written(&f, f.thread, "Hello").await;
+    retired(&f, 7).await;
+    job(&f).next(NOON).await.unwrap();
+    assert_eq!(told(&f).await.len(), 1);
+    let said = f.service().send(&f.user().await, f.thread, "/bad", None).await.unwrap();
+    assert!(reply(said).contains("so there is nothing to rate"));
+    let rated: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM verdicts").fetch_one(&f.store.pool).await.unwrap();
+    assert_eq!(rated, 0);
+}
+
+#[tokio::test]
 async fn nothing_is_told_at_night_or_of_what_was_undone_since() {
     let f = engine().await;
     written(&f, f.thread, "Hello").await;
@@ -143,18 +156,6 @@ async fn a_chat_of_a_messenger_gets_it_once_through_the_outbox() {
         .await
         .unwrap();
     assert_eq!(sent.len(), 1, "{sent:?}");
-}
-
-#[tokio::test]
-async fn bad_is_about_the_answer_before_it() {
-    let f = engine().await;
-    written(&f, f.thread, "Hello").await;
-    retired(&f, 7).await;
-    job(&f).next(NOON).await.unwrap();
-    f.service().send(&f.user().await, f.thread, "/bad", None).await.unwrap();
-    let rated: Vec<String> =
-        sqlx::query_scalar("SELECT kind FROM runs WHERE verdict = 'not_met'").fetch_all(&f.store.pool).await.unwrap();
-    assert_eq!(rated, ["chat"]);
 }
 
 #[tokio::test]

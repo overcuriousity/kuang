@@ -271,9 +271,15 @@ pub struct Checks {
 }
 
 impl Settings {
-    /// Whether anybody is asked how the runs of the owner went. The judges are measured by that.
+    /// Whether anybody is asked how the runs of the owner went.
     pub(crate) fn looks_back(&self) -> bool {
         self.evolution.enabled && self.checks.look_back()
+    }
+
+    /// Whether it is measured how often the judges are right: whenever a loop can act, because the verdicts about workers and
+    /// the questions before an act come from a judge also where nobody looks back at answers.
+    pub(crate) fn measures_judges(&self) -> bool {
+        self.evolution.enabled && self.checks.afterwards
     }
 }
 
