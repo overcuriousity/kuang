@@ -1,5 +1,6 @@
 //! Makes one of two memories that say nearly the same: each new one is compared once with the one that is nearest to it by
-//! its meaning, and a judge says how the two relate. Of two that contradict each other one goes too. Without an answer both stay. What else is near comes at night (`pairs.rs`).
+//! its meaning, and a judge says how the two relate. Of two that contradict each other one goes too. Without an answer both
+//! stay. What else is near comes at night (`pairs.rs`).
 //!
 //! Nothing is looked for in the texts to refuse a merge: both originals are kept, and each merge can be undone.
 
@@ -212,8 +213,8 @@ impl Comparing<'_> {
         let relation = match judged.decided.answer.as_str() {
             FIRST_SAYS_ALL => Relation::FirstSaysAll,
             SECOND_SAYS_ALL => Relation::SecondSaysAll,
-            // One of them goes whatever the sentence says.
-            BOTH_NEEDED if both[0].is_dream() != both[1].is_dream() => Relation::FirstSaysAll,
+            // A guess and a fact never become one, so nobody needs the sentence.
+            BOTH_NEEDED if both[0].is_dream() != both[1].is_dream() => Relation::BothNeeded(String::new()),
             BOTH_NEEDED => match self.sentence(facts, both, tried).await? {
                 Ok(text) => text.map_or(Relation::Different, Relation::BothNeeded),
                 Err(Failure { error, sentence, .. }) => {

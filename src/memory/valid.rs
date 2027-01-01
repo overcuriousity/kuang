@@ -7,6 +7,7 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 use serde::de::IgnoredAny;
+use unicode_normalization::UnicodeNormalization;
 
 use crate::store::{Message, Role};
 use crate::tools::path::{ATTACHMENT, UNHEARD, UNSEEN, VOICE, readable, readable_lines};
@@ -138,6 +139,29 @@ fn is_repetitive(lower: &str) -> bool {
 pub(crate) fn sameness(text: &str) -> String {
     let words = text.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ");
     words.trim_end_matches(['.', '。', ' ']).to_owned()
+}
+
+/// The words of a text with what stands at them, such as the minus of a number, and in their order. Two texts for which these
+/// are equal say the same in any language. An article can come and go. The German "die" is left in, because it is an English
+/// verb, and so is one in capitals, because it can be a name: a blood group, or a vitamin.
+pub(crate) fn telling(text: &str) -> Vec<String> {
+    const ARTICLES: &[&str] =
+        &["a", "an", "the", "der", "das", "den", "dem", "des", "ein", "eine", "einen", "einem", "einer", "eines"];
+    const QUOTES: &[char] = &['"', '\'', '(', ')', '„', '“', '”', '‘', '’', '«', '»'];
+    const ENDS: &[char] = &['.', ',', ';', ':', '!', '。', '，', '、'];
+    let text: String = text.nfkc().collect();
+    let words = text
+        .split_whitespace()
+        .map(|word| {
+            // Not at the start: a number can begin with its point.
+            word.trim_start_matches(QUOTES).trim_end_matches(|c| QUOTES.contains(&c) || ENDS.contains(&c))
+        })
+        .filter(|word| !word.is_empty());
+    let words = words.enumerate().filter(|(place, word)| {
+        let first = if *place == 0 { word.to_lowercase() } else { String::new() };
+        !ARTICLES.contains(word) && !ARTICLES.contains(&first.as_str())
+    });
+    words.map(|(_, word)| word.to_lowercase()).collect()
 }
 
 /// The [`sameness`] of a text that is not kept any more.

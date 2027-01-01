@@ -17,8 +17,7 @@ use super::index::{Indexed, drop_words, set_words};
 use super::pairs::set_asked;
 use super::{Store, lineage, origins, purged, runs, shown};
 use crate::error::Error;
-use crate::memory::valid::{purged_sameness, sameness};
-use crate::memory::words::Words;
+use crate::memory::valid::{purged_sameness, sameness, telling};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type, Serialize, Deserialize, ToSchema)]
 #[sqlx(rename_all = "snake_case")]
@@ -302,12 +301,12 @@ impl Store {
     /// change is undone. `judged` is what a judge has said about the two.
     ///
     /// Of two that contradict each other, the one stays that the owner has stated, and otherwise the one that was said
-    /// later, whenever Kuang has read it. False if that one is from outside, nothing has cleared it, and the other one is not like that: then a page
-    /// could take from the owner what they have said.
+    /// later, whenever Kuang has read it. False if that one is from outside, nothing has cleared it, and the other one is
+    /// not like that: then a page could take from the owner what they have said.
     ///
-    /// A dream is a guess, so one that is beside what no dream has written goes, whatever is said of the two. But what a model
-    /// has saved since without the words of the owner can be the dream once more, and then the dream stays. What is made of two
-    /// dreams is one too.
+    /// A dream is a guess, so one that is beside what no dream has written goes, whatever is said of the two. But what a
+    /// model has saved since without the words of the owner can be the dream once more. Then the dream stays if it says all
+    /// of that, and both do if both are needed. What is made of two dreams is one too.
     pub async fn merge(
         &self,
         first: i64,
@@ -331,11 +330,14 @@ impl Store {
             Relation::Different => return Ok(false),
             _ if one.is_dream() != other.is_dream() => {
                 let (dream, fact) = if one.is_dream() { (&one, &other) } else { (&other, &one) };
-                // The opposite of a dream is no repetition of it.
-                if *relation != Relation::Contradict && can_repeat(&mut tx, fact, dream).await? {
+                let says_all = if one.is_dream() { Relation::FirstSaysAll } else { Relation::SecondSaysAll };
+                let is_open = *relation == says_all || matches!(relation, Relation::BothNeeded(_));
+                if !is_open || !can_repeat(&mut tx, fact, dream).await? {
+                    into(fact, dream)?
+                } else if *relation == says_all {
                     into(dream, fact)?
                 } else {
-                    into(fact, dream)?
+                    return Ok(false);
                 }
             }
             Relation::FirstSaysAll => into(&one, &other)?,
@@ -656,7 +658,12 @@ pub(super) async fn add(
     same.retain(|memory| old.as_ref().is_none_or(|old| old.id != memory.id || memory.content == new.content));
     // The words of the owner, as far as no page can have come with them.
     let is_said = new.stated || by == Source::Owner || new.quote.is_some() && !new.outside;
-    // It gives way to what the owner says, which would otherwise still be shown as a guess. That a model repeats it says nothing.
+    // A model has the dreams in its prompt, so it can take one of them for something that the owner has said.
+    if new.source.is_of_a_model() && !is_said {
+        same.extend(dream_repeated(db, &new.content, said).await?);
+    }
+    // It gives way to what the owner says, which would otherwise still be shown as a guess. That a model repeats it says
+    // nothing.
     let gives_way = |memory: &Memory| {
         memory.state == MemoryState::Waiting || memory.is_dream() && memory.state == MemoryState::Active && is_said
     };
@@ -667,6 +674,8 @@ pub(super) async fn add(
         }
         if new.stated && !known.stated {
             items.push(changed(known, Standing { stated: true, ..known.standing() })?);
+        }
+        if is_said {
             fill_quote(db, known.id, new.quote.as_deref()).await?;
         }
         if !items.is_empty() {
@@ -684,16 +693,8 @@ pub(super) async fn add(
     {
         return Ok(Added::Known(gone.clone()));
     }
-    // A model has the dreams in its prompt, so it can take one of them for something that the owner has said. It is saved all
-    // the same, because a single other word can make it another fact.
-    let dream = if new.source.is_of_a_model() && !is_said { dream_near(db, &new.content, said).await? } else { None };
-    let source = if dream.is_some() { Source::Dream } else { new.source };
-    let new = NewMemory { source, ..new };
 
     let id = insert(db, &new, state, said, now).await?;
-    if let Some(dream) = dream {
-        lineage::dream_again(db, dream, id).await?;
-    }
     let mut give_way: Vec<&Memory> = same.iter().filter(|memory| gives_way(memory)).collect();
     if let Some(old) = &old
         && give_way.iter().all(|memory| memory.id != old.id)
@@ -707,31 +708,42 @@ pub(super) async fn add(
     find(db, id).await?.map(Added::New).ok_or(Error::Impossible)
 }
 
-/// The active dream from before this time that says nearly the same.
-async fn dream_near(db: &mut SqliteConnection, text: &str, said: OffsetDateTime) -> Result<Option<i64>, Error> {
+/// The active dream from before this time that says the same, with no other word that tells something. A judge finds the
+/// others that do.
+async fn dream_repeated(db: &mut SqliteConnection, text: &str, said: OffsetDateTime) -> Result<Option<Memory>, Error> {
     let said = said.to_offset(UtcOffset::UTC);
     let dreams = sqlx::query!(
         r#"SELECT id AS "id!", content FROM memories
            WHERE state = 'active' AND source = 'dream' AND julianday(created_at) < julianday(?) ORDER BY id"#,
         said
     );
-    let words = Words::of(text);
-    let dreams = dreams.fetch_all(db).await?;
-    Ok(dreams.iter().find(|dream| words.are_nearly(&Words::of(&dream.content))).map(|dream| dream.id))
+    let words = telling(text);
+    let dreams = dreams.fetch_all(&mut *db).await?;
+    match dreams.iter().find(|dream| telling(&dream.content) == words) {
+        Some(dream) => find(db, dream.id).await,
+        None => Ok(None),
+    }
 }
 
-/// Whether a model has saved this after the dream, and nothing shows that the owner has said it. Then it can be the dream in
-/// other words.
+/// Whether a model has saved this after the dream, and nothing shows that the owner has said it, nor anything that it stands
+/// for since a merge. Then it can be the dream in other words. What counts is when each was first said, because one that is
+/// older cannot come from the dream, however often it was said since.
 async fn can_repeat(db: &mut SqliteConnection, fact: &Memory, dream: &Memory) -> Result<bool, Error> {
-    if !fact.source.is_of_a_model() || fact.stated || fact.quote.is_some() && !fact.outside {
-        return Ok(false);
-    }
     let can = sqlx::query_scalar!(
-        r#"SELECT julianday(COALESCE(f.said_at, f.created_at)) > julianday(d.created_at) AND NOT EXISTS (
-                    SELECT 1 FROM changed x JOIN changes c ON c.id = x.change_id
-                    WHERE x.kind = 'memory' AND x.item = f.id AND c.by = 'owner' AND c.what IN ('added','approved'))
-                  AS "can!: bool"
-           FROM memories f, memories d WHERE f.id = ? AND d.id = ?"#,
+        r#"WITH RECURSIVE says(id) AS (
+             SELECT ?1
+             UNION SELECT m.id FROM says s JOIN memories m ON m.replaced_by = s.id
+             WHERE m.source <> 'dream' AND EXISTS (SELECT 1 FROM changes WHERE what = 'merged' AND NOT contradiction
+                 AND id = (SELECT MAX(change_id) FROM changed WHERE kind = 'memory' AND item = m.id)))
+           SELECT NOT EXISTS (
+             SELECT 1 FROM says s JOIN memories f ON f.id = s.id LEFT JOIN runs r ON r.id = f.run_id
+             WHERE f.source NOT IN ('chat','worker','harvest') OR f.stated OR f.quote IS NOT NULL AND NOT f.outside
+               OR MIN(julianday(f.created_at), julianday(COALESCE(f.said_at, f.created_at)),
+                      julianday(COALESCE(r.created_at, f.created_at)))
+                  <= (SELECT julianday(created_at) FROM memories WHERE id = ?2)
+               OR EXISTS (SELECT 1 FROM changed x JOIN changes c ON c.id = x.change_id
+                          WHERE x.kind = 'memory' AND x.item = f.id AND c.by = 'owner' AND c.what IN ('added','approved')))
+             AS "can!: bool""#,
         fact.id,
         dream.id
     );
@@ -748,14 +760,15 @@ async fn said_in(db: &mut SqliteConnection, run: Option<i64>, now: OffsetDateTim
 }
 
 /// When the owner has last said it, or one that it stands for since a merge. Those are only looked at here, so that
-/// undoing the merge needs to take nothing back. What may come from a page says nothing for another one, nor does a dream, which
-/// the owner has never said.
+/// undoing the merge needs to take nothing back. What may come from a page says nothing for another one, nor does a dream,
+/// which the owner has never said.
 async fn said_at(db: &mut SqliteConnection, id: i64) -> Result<OffsetDateTime, Error> {
     let said = sqlx::query!(
         r#"WITH RECURSIVE says(id) AS (
              SELECT ?1
              UNION SELECT m.id FROM says s JOIN memories m ON m.replaced_by = s.id
-             WHERE (m.source <> 'dream' OR (SELECT source FROM memories WHERE id = ?1) = 'dream') AND EXISTS (SELECT 1 FROM changes WHERE what = 'merged' AND NOT contradiction
+             WHERE (m.source <> 'dream' OR (SELECT source FROM memories WHERE id = ?1) = 'dream')
+               AND EXISTS (SELECT 1 FROM changes WHERE what = 'merged' AND NOT contradiction
                  AND id = (SELECT MAX(change_id) FROM changed WHERE kind = 'memory' AND item = m.id)))
            SELECT m.id AS "id!: i64", COALESCE(m.said_at, m.created_at) AS "said!: OffsetDateTime"
            FROM says s JOIN memories m ON m.id = s.id"#,

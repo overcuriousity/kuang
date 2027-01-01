@@ -130,18 +130,6 @@ pub(super) async fn lost_their_source(
     .await?)
 }
 
-/// Notes that this memory says once more what this dream says, and comes from what that was made from.
-pub(super) async fn dream_again(db: &mut SqliteConnection, dream: i64, memory: i64) -> Result<(), Error> {
-    sqlx::query!(
-        "INSERT INTO dreamt (dream_id, kind, item) SELECT dream_id, kind, ? FROM dreamt WHERE kind = 'memory' AND item = ?",
-        memory,
-        dream
-    )
-    .execute(db)
-    .await?;
-    Ok(())
-}
-
 /// Notes that this memory is what two dreams say together.
 pub(super) async fn merge_dreams(db: &mut SqliteConnection, [one, other]: [i64; 2], into: i64) -> Result<(), Error> {
     let both = Json([one, other]);

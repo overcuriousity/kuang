@@ -92,7 +92,7 @@ Memories and skills go to your model server with your messages, but not to guest
 At night, when all else is done, the model of `app.roles.memory` is given some of your memories and asked for something new: what connects a few that seem to have nothing to do with each other, or the general rule behind similar ones. Mostly it finds nothing, and then nothing is saved. What it finds is a memory like the others, with these differences:
 
 - It is a guess, and can be wrong. The model is told that it is its own guess and that you have not said it, and the Memories page says "Dreamt by Kuang, a guess" and links to the memories that it was made from. These stay in use.
-- When it contradicts something that is no guess, or says the same, it gives way. But what a model saves afterwards without your words for it can be the same guess once more, and then it stays one. A prompt has at most three guesses that have not helped yet.
+- When it contradicts something that is no guess, or says the same, it gives way. But what a model saves afterwards without your words for it can be the same guess once more. So the guess stays if it says all of that, and both stay if each says something of its own. A prompt has at most three guesses that have not helped yet.
 - If one of the memories behind it may come from a text from elsewhere, it is marked too, and a judge is asked about it in the same way.
 - If one of them is retired because it did harm, or taken back with all that came from one page, file or run, the dream goes too.
 - You can edit or delete it. An edited one is your own, and one that you have deleted is not dreamt again while it can still be brought back.

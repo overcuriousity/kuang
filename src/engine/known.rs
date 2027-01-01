@@ -196,8 +196,8 @@ impl Engine {
         Choice::of_skills(self.parts.skills.shown, self.room(scope, PART_FOR_SKILLS)).among(skills)
     }
 
-    /// All active ones, but only the newest guesses, if there are no more than are shown, the oldest first, so that a new one leaves the text before
-    /// it as it was.
+    /// All active ones, but only the newest guesses, if there are no more than are shown, the oldest first, so that a new one
+    /// leaves the text before it as it was.
     async fn few_memories(&self) -> Result<Option<Vec<Memory>>, Error> {
         let most = self.parts.memory.shown;
         if most == 0 {

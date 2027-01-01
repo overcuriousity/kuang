@@ -25,6 +25,7 @@ use kuang::memory::librarian::{Did, Job};
 use kuang::store::changes::{Kind, Source, Undone, What};
 use kuang::store::index::Indexed;
 use kuang::store::memories::{Added, MemoryState, NewMemory};
+use kuang::store::{DreamOf, Usage};
 use kuang::tools::redact::Redactor;
 use oc_kit::config::OcConfig;
 use oc_kit::identity::users;
@@ -483,6 +484,22 @@ async fn whatever_the_phase_says_marked_material_marks_the_dream_and_is_a_source
         let expected = if is_cleared { vec![b.memories[0]] } else { vec![b.memories[0], marked] };
         assert_eq!(sources, expected);
     }
+}
+
+/// The dream keeps the mark, and who looks for the reason has to find it.
+#[tokio::test]
+async fn what_was_marked_when_the_model_was_asked_is_a_source_also_if_it_is_cleared_by_then() {
+    let b = bench(nowhere()).await;
+    let marked = b.add("A page says that bicycles rust.", true).await;
+    let other = b.add("A bicycle needs oil in winter.", false).await;
+    clear_all(&b).await;
+    let of = DreamOf { night: NIGHT, recipe: 1, material: &[b.memories[0], marked, other], outside: true };
+    let written =
+        [Written::Memory { text: "Likes what has clear rules.".into(), from: vec![b.memories[0]], outside: false }];
+    assert_eq!(b.t.store.save_dream(of, "x", Usage::default(), &written, NOW).await.unwrap(), 1);
+    assert_eq!(b.numbers("SELECT outside FROM memories WHERE source = 'dream'").await, [1]);
+    let sources = b.numbers("SELECT memory_id FROM dreamt_from WHERE is_source ORDER BY 1").await;
+    assert_eq!(sources, [b.memories[0], marked]);
 }
 
 async fn clear_all(b: &Bench) {

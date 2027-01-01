@@ -391,6 +391,8 @@ impl Store {
         .last_insert_rowid();
         let marked: Vec<i64> = shown::uncleared_among(&mut tx, material).await?.into_iter().map(|(id, _)| id).collect();
         let is_marked = was_marked || !marked.is_empty();
+        // A mark can have been cleared while the model was asked.
+        let marked = if was_marked { from_outside(&mut tx, material).await? } else { marked };
         let mut saved = 0;
         for written in written {
             let (kind, item) = match written {
@@ -421,6 +423,17 @@ impl Store {
         self.nudge_librarian();
         Ok(saved)
     }
+}
+
+/// Those of these memories that are from outside, also if they are cleared.
+async fn from_outside(db: &mut SqliteConnection, memories: &[i64]) -> Result<Vec<i64>, Error> {
+    let memories = Json(memories);
+    Ok(sqlx::query_scalar!(
+        r#"SELECT id AS "id!" FROM memories WHERE outside AND id IN (SELECT value FROM json_each(?)) ORDER BY id"#,
+        memories
+    )
+    .fetch_all(db)
+    .await?)
 }
 
 /// What was noted before stays as it is, so the sources come first.
