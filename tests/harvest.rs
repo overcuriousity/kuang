@@ -1094,6 +1094,46 @@ async fn of_two_that_contradict_each_other_the_one_stays_that_was_said_later() {
     assert_eq!(b.merge(1, 4, Relation::Contradict).await, [1]);
 }
 
+const NEAR_THE_PARK: &str = "The user lives in Leeds, near the park.";
+
+/// Otherwise York would win, although Leeds was said last.
+#[tokio::test]
+async fn one_that_stays_was_said_when_the_later_one_of_the_two_was() {
+    for is_undone in [false, true] {
+        let b = bench().await;
+        b.finds(NEAR_THE_PARK, 0).await;
+        b.finds(YORK, 2).await;
+        b.finds(LEEDS, 4).await;
+        assert_eq!(b.merge(1, 3, Relation::FirstSaysAll).await, [1, 2]);
+        if is_undone {
+            let change = b.t.store.changes(1, None).await.unwrap()[0].id;
+            b.t.store.undo(change, LATER).await.unwrap();
+        }
+        let stay = b.merge(1, 2, Relation::Contradict).await;
+        assert_eq!(stay, if is_undone { vec![2, 3] } else { vec![1] });
+    }
+}
+
+#[tokio::test]
+async fn words_that_were_merged_away_and_are_said_again_say_the_one_that_has_stayed() {
+    for has_lost in [false, true] {
+        let b = bench().await;
+        b.finds(LEEDS, 0).await;
+        b.finds(NEAR_THE_PARK, 1).await;
+        assert_eq!(b.merge(1, 2, Relation::SecondSaysAll).await, [2]);
+        b.finds(YORK, 3).await;
+        if has_lost {
+            assert_eq!(b.merge(2, 3, Relation::Contradict).await, [3]);
+            assert_eq!(b.finds(LEEDS, 2).await, 3);
+            assert_eq!(b.finds(LEEDS, 4).await, 4);
+            assert_eq!(b.merge(3, 4, Relation::Contradict).await, [4]);
+        } else {
+            assert_eq!(b.finds(LEEDS, 4).await, 3);
+            assert_eq!(b.merge(2, 3, Relation::Contradict).await, [2]);
+        }
+    }
+}
+
 #[tokio::test]
 async fn what_has_lost_a_contradiction_and_is_said_again_later_is_a_new_fact() {
     let b = bench().await;

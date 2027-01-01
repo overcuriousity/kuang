@@ -52,7 +52,7 @@ impl Store {
     /// How many pairs are dealt with in this night. One whose question was interrupted is not.
     pub(crate) async fn asked_in_night(&self, night: &str) -> Result<usize, Error> {
         let count = sqlx::query_scalar!(
-            "SELECT COUNT(*) FROM asked_pairs WHERE night = ?1 AND (done OR failed_in = ?1)",
+            "SELECT COUNT(*) FROM asked_pairs WHERE night = ?1 AND (done OR failed_in = ?1 OR unanswered_in = ?1)",
             night
         );
         Ok(usize::try_from(count.fetch_one(&self.pool).await?).unwrap_or_default())

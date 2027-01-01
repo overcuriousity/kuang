@@ -510,6 +510,40 @@ async fn a_pair_that_the_judge_never_answers_is_asked_about_in_seven_nights() {
 }
 
 #[tokio::test]
+async fn a_pair_without_an_answer_keeps_no_other_from_its_question_but_three_in_a_row_end_the_night() {
+    let answered = async |b: &Bench| -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM asked_pairs WHERE done").fetch_one(&b.t.pool).await.unwrap()
+    };
+    let refusal = || json!({"type": "refusal"});
+    let different = || {
+        json!({"type": "choice", "probabilities": {
+            "first_says_all": 0.0, "second_says_all": 0.0, "both_needed": 0.0, "contradict": 0.0, "different": 1.0}})
+    };
+    let say = |answer: Value| {
+        let answer = json!({"answers": {"relation": answer}}).to_string();
+        (std::time::Duration::ZERO, Reply::Status(200, answer))
+    };
+    let b = bench(true).await;
+    for (number, name) in ["A", "B", "C", "D", "E"].into_iter().enumerate() {
+        b.add(name, f32::from(u8::try_from(number).unwrap())).await;
+    }
+    b.is_poor_about_relations().await;
+    let judge = ModelServer::start().await;
+    let settings = with_decision_model(&judge);
+    judge.follow_with(move |_| say(refusal()));
+    b.night_with(&settings, b.backends(), NOW).await;
+    assert_eq!((judge.requests().len(), answered(&b).await), (3, 0));
+
+    // Two in a row, and then one that is answered, and so on: nobody is away.
+    let count = std::sync::atomic::AtomicUsize::new(0);
+    judge.follow_with(move |_| {
+        say(if count.fetch_add(1, Ordering::Relaxed) % 3 == 2 { different() } else { refusal() })
+    });
+    b.night_with(&settings, b.backends(), NOW + DAY).await;
+    assert_eq!((judge.requests().len(), answered(&b).await), (13, 3));
+}
+
+#[tokio::test]
 async fn a_pair_that_was_interrupted_is_asked_about_in_the_same_night_also_as_the_last_one() {
     let b = bench(true).await;
     for number in 0..12_u8 {

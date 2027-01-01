@@ -22,6 +22,8 @@ use crate::tools::redact::Redactor;
 
 /// How many pairs are asked about in one night. A small model takes up to a minute for each.
 const MOST_PAIRS: usize = 50;
+/// After so many without an answer in a row the judge is away, and the others wait for another night.
+const MOST_UNANSWERED: usize = 3;
 
 pub struct PairParts {
     pub store: Store,
@@ -39,8 +41,17 @@ type Pair = (i64, i64);
 
 pub struct Pairs {
     parts: PairParts,
-    /// The night, and what is still to be asked about in it, the nearest first.
-    found: Mutex<Option<(String, VecDeque<Pair>)>>,
+    /// What is still to be asked about in this night, the nearest first.
+    found: Mutex<Option<Found>>,
+}
+
+struct Found {
+    night: String,
+    left: VecDeque<Pair>,
+    /// How many of the last ones nobody has answered about.
+    unanswered: usize,
+    /// One of those before is to be asked about again in another night.
+    waits: bool,
 }
 
 /// What became of the next pair.
@@ -67,10 +78,11 @@ impl Pairs {
     pub(crate) async fn next(&self, night: &str, now: OffsetDateTime) -> Result<Went, Error> {
         let PairParts { store, backends, decider, prompt, redactor, .. } = &self.parts;
         let mut found = self.found.lock().await;
-        if !matches!(&*found, Some((of, _)) if of == night) {
-            *found = Some((night.to_owned(), self.near(night).await?));
+        if !matches!(&*found, Some(Found { night: of, .. }) if of == night) {
+            let left = self.near(night).await?;
+            *found = Some(Found { night: night.to_owned(), left, unanswered: 0, waits: false });
         }
-        let Some((_, left)) = &mut *found else { return Ok(Went::Over) };
+        let Some(Found { left, unanswered, waits, .. }) = &mut *found else { return Ok(Went::Over) };
         while let Some(pair) = left.front().copied() {
             let active =
                 async |id| Ok::<_, Error>(store.memory(id).await?.filter(|memory| memory.state == MemoryState::Active));
@@ -113,8 +125,13 @@ impl Pairs {
                     // Only the decision model is good enough then, and it may be away. No other can be asked for it.
                     if judged.is_none() && !decider.has_language_for(Matter::Relation).await {
                         store.leave_unanswered(pair, night).await?;
-                        *found = None;
-                        return Ok(Went::Waits);
+                        left.pop_front();
+                        (*unanswered, *waits) = (*unanswered + 1, true);
+                        if *unanswered >= MOST_UNANSWERED {
+                            *found = None;
+                            return Ok(Went::Waits);
+                        }
+                        return Ok(Went::Asked);
                     }
                     if !has_failed {
                         // These two may be what ends the server of the model, so the others come before them.
@@ -127,11 +144,13 @@ impl Pairs {
                 }
             }
             left.pop_front();
+            *unanswered = 0;
             return Ok(Went::Asked);
         }
+        let went = if *waits { Went::Waits } else { Went::Over };
         // Whoever asks for another night gets what is new by then.
         *found = None;
-        Ok(Went::Over)
+        Ok(went)
     }
 
     /// Those that are near and were not asked about, the nearest first, and at the end those with which a model has failed.

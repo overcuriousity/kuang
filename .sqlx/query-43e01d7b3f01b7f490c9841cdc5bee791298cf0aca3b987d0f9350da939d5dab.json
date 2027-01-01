@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT COUNT(*) FROM asked_pairs WHERE night = ?1 AND (done OR failed_in = ?1)",
+  "query": "SELECT COUNT(*) FROM asked_pairs WHERE night = ?1 AND (done OR failed_in = ?1 OR unanswered_in = ?1)",
   "describe": {
     "columns": [
       {
@@ -17,5 +17,5 @@
       false
     ]
   },
-  "hash": "a00429f629a830731b5437aa6ea1af068a881e8e1224f87fd6a4fa6171d577eb"
+  "hash": "43e01d7b3f01b7f490c9841cdc5bee791298cf0aca3b987d0f9350da939d5dab"
 }
