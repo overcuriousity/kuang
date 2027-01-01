@@ -385,7 +385,15 @@ async fn asked_afterwards(kill: Option<Duration>) -> (Duration, i64) {
     assert_at_rest(&pool, &about).await;
     let asked = "SELECT topic || ' ' || run_id || ' ' || tries FROM asked_runs ORDER BY topic, run_id";
     // Nobody knows yet how good the judge is that has confirmed them, so no case is made of them.
-    let expected = ["answered 1 1", "answered 2 1", "case 1 0", "case 2 0", "follow_up 1 1", "used 1 1", "used 2 1"];
+    let mut expected = vec!["answered 1 1", "answered 2 1", "case 2 0", "follow_up 1 1", "used 1 1", "used 2 1"];
+    // What the next message says is asked about first. If that message came before the first answer was judged, the run of
+    // that answer was never confirmed.
+    let was_confirmed =
+        "SELECT MIN(CASE question WHEN 'answered' THEN id END) < MAX(CASE question WHEN 'follow_up' THEN id END)
+                         FROM decisions WHERE about = 'run' AND item = 1";
+    if numbers(&pool, was_confirmed).await == [1] {
+        expected.insert(2, "case 1 0");
+    }
     assert_eq!(texts(&pool, asked).await, expected, "{about}");
     let effects = "SELECT run_id || ' ' || item || ' ' || relied || ' ' || misled FROM effects ORDER BY run_id";
     assert_eq!(texts(&pool, effects).await, ["1 1 1 0", "2 1 1 0"], "{about}");
