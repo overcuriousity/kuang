@@ -451,8 +451,10 @@ async fn a_window_later(f: &Fixture) {
         ("changes", "created_at"),
         ("acts", "created_at"),
     ] {
+        // Without zeros at the end, as the server writes a time: it looks for some of these by their text.
         let sql = format!(
-            "UPDATE {table} SET {column} = strftime('%Y-%m-%dT%H:%M:%fZ', julianday({column}) - {SOURCE_DAYS} - 1)
+            "UPDATE {table} SET {column} = rtrim(rtrim(
+               strftime('%Y-%m-%dT%H:%M:%f', julianday({column}) - {SOURCE_DAYS} - 1), '0'), '.') || 'Z'
              WHERE {column} IS NOT NULL"
         );
         sqlx::query(sqlx::AssertSqlSafe(sql)).execute(&f.store.pool).await.unwrap();
