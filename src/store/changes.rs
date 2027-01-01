@@ -229,6 +229,8 @@ pub struct MergedInto {
     pub change: i64,
     /// The one that has stayed or was made.
     pub memory: i64,
+    /// It has stayed because the other one contradicts it.
+    pub is_contradiction: bool,
 }
 
 impl Change {
@@ -407,7 +409,8 @@ async fn merges_into(db: &mut SqliteConnection, memories: &[i64]) -> Result<Vec<
     let memories = Json(memories);
     Ok(sqlx::query_as!(
         MergedInto,
-        r#"SELECT c.item AS "memory!: i64", MAX(c.change_id) AS "change!: i64"
+        r#"SELECT c.item AS "memory!: i64", MAX(c.change_id) AS "change!: i64",
+                  h.contradiction AS "is_contradiction!: bool"
            FROM changed c JOIN changes h ON h.id = c.change_id
            WHERE c.kind = 'memory' AND c.item IN (SELECT value FROM json_each(?)) AND h.what = 'merged'
              AND c.after ->> 'state' = 'active' AND NOT EXISTS (SELECT 1 FROM changes WHERE undoes = h.id)

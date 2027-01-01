@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE asked_pairs SET unanswered_in = ?1, unanswered = unanswered + 1, done = unanswered + 1 >= ?2\n             WHERE one = ?3 AND other = ?4 AND unanswered_in IS NOT ?1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": []
+  },
+  "hash": "c3410ac5a38c12023c66767fa5e15ba6349bb71c2c41a72c468879df2767e47f"
+}

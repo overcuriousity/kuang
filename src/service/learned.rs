@@ -51,7 +51,7 @@ pub struct MemoryDetail {
     /// Those whose place it has taken, by an edit or a merge.
     pub instead_of: Vec<Memory>,
     /// The merge that has put it there. Undoing that brings them back.
-    pub merge: Option<i64>,
+    pub merge: Option<MergedInto>,
     /// A loop has taken it out of use, most often because it harmed more often than it helped.
     pub is_retired: bool,
     /// The same, because nothing had used it for long. Then it did no harm.
@@ -100,6 +100,8 @@ pub struct MergeBehind {
     pub memory: i64,
     /// The others, which are not in use either.
     pub instead_of: Vec<i64>,
+    /// There is one of them, and it contradicts the memory.
+    pub is_contradiction: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -226,7 +228,7 @@ impl Service {
         let detail = |memory: Memory| MemoryDetail {
             found_in: found_in.iter().find(|place| place.memory == memory.id).cloned(),
             instead_of: gone.iter().filter(|gone| gone.replaced_by == Some(memory.id)).cloned().collect(),
-            merge: merges.iter().find(|merge| merge.memory == memory.id).map(|merge| merge.change),
+            merge: merges.iter().find(|merge| merge.memory == memory.id).copied(),
             is_retired: retired.contains(&memory.id),
             is_unused: unused.contains(&memory.id),
             memory,
@@ -392,10 +394,10 @@ impl Service {
         }
         let behind = if change.undone_by.is_none() { store.merge_behind(change.id).await? } else { None };
         let merge = match behind {
-            Some(MergedInto { change, memory }) => {
+            Some(MergedInto { change, memory, is_contradiction }) => {
                 let items = store.change(change).await?.map(|merge| merge.items).unwrap_or_default();
                 let others = items.into_iter().map(|changed| changed.item).filter(|item| *item != memory);
-                Some(MergeBehind { change, memory, instead_of: others.collect() })
+                Some(MergeBehind { change, memory, instead_of: others.collect(), is_contradiction })
             }
             None => None,
         };

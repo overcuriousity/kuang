@@ -110,8 +110,12 @@ impl Merges {
             comparing.is_there().await?;
         }
         let pair = (first.id, second.id);
-        let (relation, judged) = match comparing.compare([&first, &second]).await? {
+        let (relation, judged) = match comparing.compare([&first, &second], tried).await? {
             Compared::As(relation, judged) => (relation, judged),
+            // Only a decision model is good enough then, and it may be away. The night asks about the two again.
+            Compared::Failed { judged: None, .. } if !self.parts.decider.has_language_for(Matter::Relation).await => {
+                return store.set_compared(beside, None, now).await;
+            }
             Compared::Failed { why, judged, error } => {
                 let judged = judged.as_ref().map(|judged| (judged, pair));
                 if !tried {
@@ -174,8 +178,13 @@ impl Comparing<'_> {
         Asker { backends: Cow::Borrowed(self.backends), redactor: self.redactor, too_long: TOO_LONG }
     }
 
+    /// An error if none of the language models is there that the question goes to. Whether a decision model is, nobody can
+    /// say, so without any other it is asked.
     pub(super) async fn is_there(&self) -> Result<(), Error> {
-        self.asker().is_there().await
+        if !self.decider.has_language_for(Matter::Relation).await {
+            return Ok(());
+        }
+        self.decider.asker(&[Matter::Relation]).await.is_there().await
     }
 
     /// An error if the model would not have answered to other texts either.
@@ -187,7 +196,8 @@ impl Comparing<'_> {
         }
     }
 
-    pub(super) async fn compare(&self, both: [&Memory; 2]) -> Result<Compared, Error> {
+    /// `tried`: a model has failed with the two before. The caller has asked then whether a judge is there.
+    pub(super) async fn compare(&self, both: [&Memory; 2], tried: bool) -> Result<Compared, Error> {
         // As JSON, so that no text can end its quotation.
         let [one, other] = both.map(|memory| json!(readable(&self.redactor.clean_hidden(&memory.content))));
         // The mark of what is from outside is with the memory, so what looks like one in its text is none.
@@ -200,7 +210,7 @@ impl Comparing<'_> {
         let relation = match judged.decided.answer.as_str() {
             FIRST_SAYS_ALL => Relation::FirstSaysAll,
             SECOND_SAYS_ALL => Relation::SecondSaysAll,
-            BOTH_NEEDED => match self.sentence(facts, both).await? {
+            BOTH_NEEDED => match self.sentence(facts, both, tried).await? {
                 Ok(text) => text.map_or(Relation::Different, Relation::BothNeeded),
                 Err(Failure { error, sentence, .. }) => {
                     return Ok(Compared::Failed { why: sentence, judged: Some(judged), error: Some(error) });
@@ -213,13 +223,17 @@ impl Comparing<'_> {
     }
 
     /// One for both, which only a language model can write. Nothing if it wrote none that is fit to take their place.
-    async fn sentence(&self, facts: String, both: [&Memory; 2]) -> Result<Result<Option<String>, Failure>, Error> {
+    async fn sentence(
+        &self,
+        facts: String,
+        both: [&Memory; 2],
+        tried: bool,
+    ) -> Result<Result<Option<String>, Failure>, Error> {
         let Self { backends, prompt, redactor, .. } = self;
         let schema = schema();
         let max_tokens = backends.longest_answer(MAX_TOKENS);
-        // The caller has made sure that the model is there.
-        let asked =
-            Question { system: prompt, text: format!("{facts}\n\n{END}"), schema: &schema, max_tokens, tried: false };
+        // Other models can be asked for it than for the answer before.
+        let asked = Question { system: prompt, text: format!("{facts}\n\n{END}"), schema: &schema, max_tokens, tried };
         let Answer { object, backend, usage } = match self.asker().ask(asked).await? {
             Ok(answer) => answer,
             Err(failure) => return Ok(Err(failure)),

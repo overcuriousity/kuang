@@ -270,6 +270,10 @@ async fn the_changes_say_which_one_has_resolved_a_contradiction() {
         (&changes["changes"][0]["contradiction"], &changes["changes"][1]["contradiction"]),
         (&json!(true), &Value::Null)
     );
+    let said = s.client.says(&["memory", "delete", "2"]).await;
+    let expected = "Memory 2 had taken the place of memory 1, which contradicts it and is not in use either; that and \
+        then `kuang memory undo 3` bring both back.\n";
+    assert!(said.ends_with(expected), "{said}");
 }
 
 #[tokio::test]

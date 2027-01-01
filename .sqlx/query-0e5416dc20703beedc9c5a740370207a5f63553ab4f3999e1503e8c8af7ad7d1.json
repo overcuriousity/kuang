@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO memories (content, sameness, state, source, stated, outside, run_id, asked_message, asked_call,\n                               quote, said_at, created_at)\n         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 12
+    },
+    "nullable": []
+  },
+  "hash": "0e5416dc20703beedc9c5a740370207a5f63553ab4f3999e1503e8c8af7ad7d1"
+}

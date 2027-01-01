@@ -21,7 +21,7 @@ use oc_kit::config::OcConfig;
 use oc_kit::identity::users;
 use serde_json::json;
 use support::api::{call, json, refusal, token};
-use support::engine::{Fixture, engine};
+use support::engine::{Fixture, engine, until};
 use support::model_server::{ModelServer, Reply};
 use support::pages::{garden, has};
 use support::{App, app, app_with};
@@ -374,6 +374,44 @@ async fn a_run_of_what_can_come_back_keeps_its_steps() {
             assert_eq!(count(&f, &format!("runs WHERE id = {id} AND emptied_at IS NOT NULL")).await, 1, "{what}");
         }
     }
+}
+
+/// Undoing the rejection brings the version back.
+#[tokio::test]
+async fn the_runs_of_a_draft_that_was_rejected_keep_their_steps_for_30_days() {
+    let f = engine().await;
+    let (now, old) = (now(), now() - Duration::days(91));
+    let mut runs = Vec::new();
+    for (id, days) in [(1, 3), (2, 40)] {
+        let at = format!("strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-{days} days')");
+        let of = chat(&f, old).await;
+        runs.push(of);
+        run(
+            &f,
+            &format!(
+                "INSERT INTO skills (id, name, state, created_at) VALUES ({id}, 's{id}', 'active', {at});
+                 INSERT INTO skill_versions (id, skill_id, version, summary, documentation, state, source, created_at)
+                 VALUES ({id}, {id}, 1, 'a', 'b', 'rejected', 'draft', {at});
+                 INSERT INTO drafts (id, status, version_id, created_at) VALUES ({id}, 'done', {id}, {at});
+                 INSERT INTO draft_runs (run_id, draft_id) VALUES ({of}, {id});
+                 INSERT INTO changes (what, by, created_at) VALUES ('rejected', 'owner', {at});
+                 INSERT INTO changed (change_id, kind, item, before, after)
+                 VALUES ((SELECT MAX(id) FROM changes), 'version', {id}, '{{\"state\":\"approved\"}}', '{{\"state\":\"rejected\"}}');"
+            ),
+        )
+        .await;
+    }
+    newest(&f, now).await;
+    run(&f, "UPDATE asked_runs SET done = 1").await;
+    let emptied = async || {
+        let [recent, long_ago] = runs[..] else { panic!() };
+        let is = async |id: i64| count(&f, &format!("runs WHERE id = {id} AND emptied_at IS NOT NULL")).await == 1;
+        [is(recent).await, is(long_ago).await]
+    };
+    clean(&f, now).await;
+    assert_eq!(emptied().await, [false, true]);
+    clean(&f, now + Duration::days(28)).await;
+    assert_eq!(emptied().await, [true, true]);
 }
 
 #[tokio::test]
@@ -1117,6 +1155,43 @@ async fn a_night_by_hand_begins_with_the_first_part_also_in_an_open_night() {
         .unwrap();
     let NightReport { done, left } = a.st.service.night(&user).await.unwrap();
     assert!(done.contains_key("files") && left.is_empty(), "{done:?} {left:?}");
+    a.st.service.shutdown().await;
+}
+
+/// The list of pairs is made once a night.
+#[tokio::test]
+async fn a_night_by_hand_asks_about_what_has_come_since_an_open_one_has_listed_the_pairs() {
+    let model = ModelServer::start().await;
+    model.follow(|_| {
+        let answer = json!({"relation": "different"}).to_string();
+        (std::time::Duration::from_millis(600), Reply::Text(answer))
+    });
+    let url = model.url();
+    let a = app_with(OcConfig::default(), |s| {
+        s.evolution.housekeeping = true;
+        (s.memory.enabled, s.memory.merge) = (true, true);
+        s.backends[0].base_url = Some(url);
+    })
+    .await;
+    let add = async |number: i64| {
+        let sql = "INSERT INTO memories (content, sameness, state, source, stated, outside, created_at)
+                   VALUES (?1, ?1, 'active', 'chat', 1, 0, ?2)";
+        let content = format!("likes green tea number{number}");
+        sqlx::query(sql).bind(content).bind(now()).execute(&a.st.pool).await.unwrap();
+    };
+    for number in 0..3 {
+        add(number).await;
+    }
+    night_before(&a.st.pool, now()).await;
+    sqlx::query("UPDATE nights SET ended_at = ?").bind(now() - Duration::days(4)).execute(&a.st.pool).await.unwrap();
+    a.st.service.resume().await.unwrap();
+    until(|| !model.requests().is_empty()).await;
+    add(3).await;
+    let user = users::by_username(&a.st.pool, "alice").await.unwrap().unwrap();
+    a.st.service.night(&user).await.unwrap();
+    let asked: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM asked_pairs WHERE done").fetch_one(&a.st.pool).await.unwrap();
+    assert_eq!(asked, 6);
     a.st.service.shutdown().await;
 }
 

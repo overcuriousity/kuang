@@ -259,7 +259,7 @@ impl Store {
         let mut saved = 0;
         for HarvestedFact { memory, run, judged, is_kept } in facts {
             let about = if is_kept {
-                add(&mut tx, memory.source, memory, None, now).await?.about()
+                add(&mut tx, memory.source, memory, None, Some(run), now).await?.about()
             } else {
                 About::Memory(None)
             };

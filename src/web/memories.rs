@@ -18,7 +18,7 @@ use super::{Ctx, Fields, Id, owners_only, workbench};
 use crate::engine::prompt::shown;
 use crate::service::learned::{MemoryAction, MemoryDetail, MemoryQuery, SavedMemory};
 use crate::state::AppState;
-use crate::store::changes::Area;
+use crate::store::changes::{Area, MergedInto};
 use crate::store::harvests::Unread;
 use crate::store::memories::{Memory, MemoryState, Source};
 use crate::tools::memory::{FoundMessage, Speaker};
@@ -139,7 +139,7 @@ struct View {
     replaced_by: Option<(i64, String)>,
     /// The number, where it stands, the text and the owner's words of each.
     instead_of: Vec<(i64, String, Html, Option<Html>)>,
-    merge: Option<i64>,
+    merge: Option<MergedInto>,
     is_active: bool,
     is_gone: bool,
     edit: Option<EditForm>,

@@ -700,3 +700,31 @@ async fn what_was_said_before_a_threshold_was_saved_or_undone_is_known_after_the
         sqlx::query_scalar("SELECT counts_from FROM judge_rates ORDER BY question").fetch_all(&pool).await.unwrap();
     assert_eq!(from, [Some("then".to_owned()), Some("then".to_owned()), None]);
 }
+
+#[tokio::test]
+async fn when_something_was_said_is_known_after_the_update_by_its_run_and_by_what_it_was_made_of() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = before(dir.path(), 20_270_104_000_020, 31).await;
+    let alice = add_user(&pool, "alice").await;
+    let sql = format!(
+        r#"INSERT INTO threads (id, user_id, name, origin, created_at, updated_at) VALUES (1, {alice}, 't', 'web', '', '');
+        INSERT INTO runs (id, thread_id, kind, status, created_at) VALUES
+          (1, 1, 'chat', 'done', '2026-01-01T00:00:00Z'), (2, 1, 'chat', 'done', '2026-01-02T00:00:00Z');
+        INSERT INTO memories (id, content, sameness, state, source, stated, outside, run_id, created_at) VALUES
+          (1, 'a', 'a', 'replaced', 'harvest', 0, 0, 1, '2026-03-01T00:00:00Z'),
+          (2, 'b', 'b', 'replaced', 'harvest', 0, 0, 2, '2026-03-01T00:00:00Z'),
+          (3, 'a b', 'a b', 'active', 'merge', 0, 0, NULL, '2026-03-02T00:00:00Z'),
+          (4, 'd', 'd', 'active', 'owner', 1, 0, NULL, '2026-03-03T00:00:00Z');
+        INSERT INTO changes (id, what, by, created_at) VALUES (1, 'merged', 'merge', '2026-03-02T00:00:00Z');
+        INSERT INTO changed (change_id, kind, item, before, after) VALUES
+          (1, 'memory', 1, '{{}}', '{{}}'), (1, 'memory', 2, '{{}}', '{{}}'), (1, 'memory', 3, NULL, '{{}}');"#
+    );
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&pool).await.unwrap();
+    pool.close().await;
+
+    let pool = kuang::db::open(dir.path()).await.unwrap();
+    let said: Vec<Option<String>> =
+        sqlx::query_scalar("SELECT said_at FROM memories ORDER BY id").fetch_all(&pool).await.unwrap();
+    let day = |day: u8| Some(format!("2026-01-0{day}T00:00:00Z"));
+    assert_eq!(said, [day(1), day(2), day(2), None]);
+}

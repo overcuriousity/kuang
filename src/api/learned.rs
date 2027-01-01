@@ -344,6 +344,9 @@ struct ItemView {
 struct MergeView {
     /// The merge.
     change: i64,
+    /// One memory has taken the place of another because both cannot be true.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    contradiction: bool,
     /// The memory that had taken the place of the others.
     memory: i64,
     /// The memories that are not in use because of it.
@@ -419,6 +422,7 @@ impl From<Logged> for ChangeView {
                 change: merge.change,
                 memory: merge.memory,
                 instead_of: merge.instead_of,
+                contradiction: merge.is_contradiction,
             }),
         }
     }

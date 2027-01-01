@@ -58,6 +58,11 @@ impl Pairs {
         Self { parts, found: Mutex::default() }
     }
 
+    /// Before a night that is done from its beginning once more.
+    pub(crate) async fn begin_again(&self) {
+        *self.found.lock().await = None;
+    }
+
     /// Asks about the next pair of this night.
     pub(crate) async fn next(&self, night: &str, now: OffsetDateTime) -> Result<Went, Error> {
         let PairParts { store, backends, decider, prompt, redactor, .. } = &self.parts;
@@ -88,7 +93,7 @@ impl Pairs {
                 comparing.is_there().await?;
             }
             let [first, second] = in_order(older, newer);
-            match comparing.compare([&first, &second]).await? {
+            match comparing.compare([&first, &second], has_failed).await? {
                 Compared::As(relation, judged) => {
                     let is_merged = store.merge(first.id, second.id, &relation, Some(&judged), &[], now).await?;
                     if !is_merged {
@@ -107,6 +112,7 @@ impl Pairs {
                     store.suspect_pair(pair).await?;
                     // Only the decision model is good enough then, and it may be away. No other can be asked for it.
                     if judged.is_none() && !decider.has_language_for(Matter::Relation).await {
+                        store.leave_unanswered(pair, night).await?;
                         *found = None;
                         return Ok(Went::Waits);
                     }

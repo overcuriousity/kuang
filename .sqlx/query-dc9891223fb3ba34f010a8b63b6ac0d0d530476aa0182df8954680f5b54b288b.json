@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT contradiction AS \"is!: bool\" FROM changes\n           WHERE id = (SELECT MAX(change_id) FROM changed WHERE kind = 'memory' AND item = ?)",
+  "describe": {
+    "columns": [
+      {
+        "name": "is!: bool",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "changes",
+            "name": "contradiction"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "dc9891223fb3ba34f010a8b63b6ac0d0d530476aa0182df8954680f5b54b288b"
+}

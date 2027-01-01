@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use kuang::checks::Matter;
-use kuang::config::Embeddings;
+use kuang::config::{DecisionFormat, DecisionSettings, Embeddings, Settings};
 use kuang::evolution::night::{Housekeeping, HousekeepingParts, Nights, Window};
 use kuang::files::Files;
 use kuang::llm::{NamedBackend, Pool};
@@ -89,11 +89,14 @@ impl Bench {
 
     /// As after a start of the server.
     fn job(&self) -> Housekeeping {
-        let backends = self.backends();
+        self.job_with(&settings(), self.backends())
+    }
+
+    fn job_with(&self, settings: &Settings, backends: Pool) -> Housekeeping {
         let pairs = PairParts {
             store: self.t.store.clone(),
             embedder: self.embedder(),
-            decider: support::decider(&settings(), backends.clone(), Path::new("/nowhere"), &self.t.store),
+            decider: support::decider(settings, backends.clone(), Path::new("/nowhere"), &self.t.store),
             backends,
             prompt: "Write one sentence.".into(),
             redactor: Redactor::new([KEY.to_owned()]),
@@ -114,16 +117,30 @@ impl Bench {
 
     /// Goes through the night of this time, or as much of it as there is still to do.
     async fn night(&self, now: OffsetDateTime) {
+        self.night_with(&settings(), self.backends(), now).await;
+    }
+
+    async fn night_with(&self, settings: &Settings, backends: Pool, now: OffsetDateTime) {
         // The first one of all is never made up.
         let sql = "INSERT OR IGNORE INTO nights (day, job, ended_at) VALUES ('before', 'pairs', ?)";
         sqlx::query(sql).bind(now - Duration::days(1)).execute(&self.t.pool).await.unwrap();
-        let job = self.job();
+        let job = self.job_with(settings, backends);
         for _ in 0..1000 {
             if job.next(now).await.unwrap() != Did::Something {
                 return;
             }
         }
         panic!("it never ends");
+    }
+
+    /// The language model has been wrong about them too often.
+    async fn is_poor_about_relations(&self) {
+        let decider = support::decider(&settings(), self.backends(), Path::new("/nowhere"), &self.t.store);
+        let sql =
+            "INSERT INTO judge_rates (judge, question, wording, good_accepted, good, bad_caught, bad, updated_at, is_poor)
+             VALUES (?, 'relation', ?, 1, 1, 1, 1, '2026-01-01T00:00:00Z', 1)";
+        let rates = sqlx::query(sql).bind(&settings().backends[0].model).bind(decider.wording(Matter::Relation));
+        rates.execute(&self.t.pool).await.unwrap();
     }
 
     async fn add(&self, content: &str, angle: f32) -> i64 {
@@ -377,12 +394,7 @@ async fn without_a_judge_that_is_good_enough_the_pairs_wait() {
     let b = bench(true).await;
     b.add("A", 0.0).await;
     b.add("B", 1.0).await;
-    let decider = support::decider(&settings(), b.backends(), Path::new("/nowhere"), &b.t.store);
-    let sql =
-        "INSERT INTO judge_rates (judge, question, wording, good_accepted, good, bad_caught, bad, updated_at, is_poor)
-               VALUES (?, 'relation', ?, 1, 1, 1, 1, '2026-01-01T00:00:00Z', 1)";
-    let rates = sqlx::query(sql).bind(&settings().backends[0].model).bind(decider.wording(Matter::Relation));
-    rates.execute(&b.t.pool).await.unwrap();
+    b.is_poor_about_relations().await;
     for night in 0..4 {
         b.night(NOW + DAY * night).await;
     }
@@ -390,6 +402,111 @@ async fn without_a_judge_that_is_good_enough_the_pairs_wait() {
     b.run("UPDATE judge_rates SET is_poor = 0").await;
     b.night(NOW + DAY * 4).await;
     assert_eq!(b.asked().len(), 1);
+}
+
+fn with_decision_model(judge: &ModelServer) -> Settings {
+    let mut with_judge = settings();
+    with_judge.decision = Some(DecisionSettings {
+        format: DecisionFormat::Systemone,
+        base_url: judge.url(),
+        api_key: None,
+        model: "kev-4b".into(),
+        active: true,
+        context_chars: 24_000,
+        thresholds: Default::default(),
+    });
+    with_judge
+}
+
+fn away(_: &Value) -> (std::time::Duration, Reply) {
+    (std::time::Duration::ZERO, Reply::Status(500, "{}".into()))
+}
+
+/// Another model that is there, but is not asked about it, says nothing about why the judge has not answered.
+#[tokio::test]
+async fn while_the_only_good_model_is_away_no_pair_loses_a_try() {
+    let b = bench(true).await;
+    b.add("A", 0.0).await;
+    b.add("B", 1.0).await;
+    b.is_poor_about_relations().await;
+    let good = ModelServer::start().await;
+    good.follow(away);
+    let backends = || {
+        let mut config = settings().backends.remove(0);
+        (config.name, config.model, config.base_url) = ("good".into(), "good".into(), Some(good.url()));
+        let mut poor = settings().backends.remove(0);
+        poor.base_url = Some(b.server.url());
+        Pool::new([config, poor].iter().map(|config| Arc::new(NamedBackend::new(config).unwrap())).collect())
+    };
+    b.run("INSERT INTO nights (day, job, ended_at) VALUES ('before', 'pairs', '2026-12-09T02:00:00Z')").await;
+    for night in 0..4 {
+        let job = b.job_with(&settings(), backends());
+        for _ in 0..5 {
+            // It fails, and the librarian pauses.
+            let _ = job.next(NOW + DAY * night).await;
+        }
+    }
+    let tries: i64 = sqlx::query_scalar("SELECT tries FROM asked_pairs").fetch_one(&b.t.pool).await.unwrap();
+    assert_eq!(tries, 0);
+    good.follow(|request| {
+        let asks = !request["response_format"].is_null();
+        (std::time::Duration::ZERO, Reply::Text(if asks { relation("contradict") } else { "yes".into() }))
+    });
+    b.night_with(&settings(), backends(), NOW + DAY * 4).await;
+    assert_eq!((b.state(1).await, b.state(2).await), (MemoryState::Replaced, MemoryState::Active));
+    assert_eq!(b.asked().len(), 0);
+}
+
+#[tokio::test]
+async fn the_decision_model_is_asked_again_also_while_a_poor_language_model_is_away() {
+    let b = bench(true).await;
+    b.add("A", 0.0).await;
+    b.add("B", 1.0).await;
+    b.is_poor_about_relations().await;
+    b.server.follow(away);
+    let judge = ModelServer::start().await;
+    let says = |answer: Value| Reply::Status(200, json!({"answers": {"relation": answer}}).to_string());
+    judge.reply(says(json!({"type": "refusal"})));
+    b.night_with(&with_decision_model(&judge), b.backends(), NOW).await;
+    assert_eq!(b.state(1).await, MemoryState::Active);
+    judge.reply(says(json!({"type": "choice", "probabilities": {
+        "first_says_all": 0.0, "second_says_all": 0.0, "both_needed": 0.0, "contradict": 1.0, "different": 0.0}})));
+    b.night_with(&with_decision_model(&judge), b.backends(), NOW + DAY).await;
+    assert_eq!((b.state(1).await, b.state(2).await), (MemoryState::Replaced, MemoryState::Active));
+}
+
+/// Only the decision model is good enough here. It may be away, so that costs no try, but not for ever.
+#[tokio::test]
+async fn a_pair_that_the_judge_never_answers_is_asked_about_in_seven_nights() {
+    let b = bench(true).await;
+    b.add("A", 0.0).await;
+    b.add("B", 1.0).await;
+    let judge = ModelServer::start().await;
+    judge.follow(|_| {
+        let refusal = json!({"answers": {"relation": {"type": "refusal"}}});
+        (std::time::Duration::ZERO, Reply::Status(200, refusal.to_string()))
+    });
+    let with_judge = with_decision_model(&judge);
+    b.is_poor_about_relations().await;
+    let night = async |night: i32| {
+        let before = judge.requests().len();
+        b.night_with(&with_judge, b.backends(), NOW + DAY * night).await;
+        judge.requests().len() - before
+    };
+    let mut asked = Vec::new();
+    for number in 0..9 {
+        // Doing the first one again is no other night.
+        if number == 0 {
+            night(0).await;
+            b.run("UPDATE nights SET ended_at = NULL, job = 'pairs' WHERE day <> 'before'").await;
+        }
+        asked.push(night(number).await > 0);
+    }
+    assert_eq!(asked, [true, true, true, true, true, true, true, false, false]);
+
+    // Another one is asked about all the same.
+    b.add("C", 2.0).await;
+    assert!(night(9).await > 0);
 }
 
 #[tokio::test]

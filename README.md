@@ -121,14 +121,14 @@ The Checks page, linked from the chat, lists what the judge has said. Mark there
 
 ### Learning from how it went
 
-By these verdicts Kuang changes what it has learned: it takes a memory out of use that harms or that nothing has used for 180 days, revises a skill that fails, and gives a task that misses its aim another text or pauses it. To see whether something helps, it now and then leaves a memory or a skill out of a prompt. Each change is in the log and can be undone.
+By these verdicts Kuang changes what it has learned: it takes a memory out of use that harms or that nothing has used in six months that count, revises a skill that fails, and gives a task that misses its aim another text or pauses it. To see whether something helps, it now and then leaves a memory or a skill out of a prompt. Each change is in the log and can be undone.
 
 ```toml
 [app.evolution]
 enabled = false   # stops all of it; what was changed so far stays
 ```
 
-Each night a judge also looks at the memories that are near to each other, by their meaning or, without `[app.memory.embeddings]`, by their words, and Kuang makes one of two that say the same. It asks about 50 pairs a night, the nearest first, and about each pair once. `merge = false` in `[app.memory]` stops that. Of two that contradict each other, such as two places where you live, the one stays that you have stated yourself, and otherwise the one that was learned later. What may come from a web page, a file or a command never takes the place of what does not. The log says so, and undoing it there brings the other one back. A memory that you have stated yourself is not retired for being unused, nor is one that has taken the place of such a memory, or that you have brought back. Months in which you have sent fewer than 20 messages with memories in the prompt do not count.
+Each night a judge also looks at the memories that are near to each other, by their meaning or, without `[app.memory.embeddings]`, by their words, and Kuang makes one of two that say the same. It asks about 50 pairs a night, the nearest first, and about each pair once. `merge = false` in `[app.memory]` stops that. Of two that contradict each other, such as two places where you live, the one stays that you have stated yourself, and otherwise the one that you have said later, also when Kuang has read that conversation first. If you say again what has lost, it is a new memory. What may come from a web page, a file or a command never takes the place of what does not. The log says so, and undoing it there brings the other one back. A memory that you have stated yourself is not retired for being unused, nor is one that has taken the place of such a memory, or that you have brought back. A month counts if you have sent at least 20 messages in it with memories in the prompt.
 
 ### A decision model
 

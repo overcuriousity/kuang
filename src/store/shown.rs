@@ -239,25 +239,7 @@ impl Store {
     /// nor edited them nor brought them back after a judge had rejected them, which takes reading them. One that a merge
     /// has made is cleared too if all were that it was made of.
     pub(crate) async fn uncleared_among(&self, memories: &[i64]) -> Result<Vec<(i64, String)>, Error> {
-        let memories = Json(memories);
-        let rows = sqlx::query!(
-            r#"WITH RECURSIVE origin(memory, item) AS (
-                 SELECT value, value FROM json_each(?)
-                 WHERE NOT EXISTS (SELECT 1 FROM cleared_memories WHERE id = value)
-                 UNION
-                 SELECT o.memory, part.item FROM origin o
-                 JOIN changed made ON made.kind = 'memory' AND made.item = o.item AND made.before IS NULL
-                 JOIN changes c ON c.id = made.change_id AND c.what = 'merged'
-                 JOIN changed part ON part.change_id = c.id AND part.kind = 'memory' AND part.item <> o.item
-                 WHERE NOT EXISTS (SELECT 1 FROM cleared_memories WHERE id = part.item))
-               SELECT m.id AS "id!", m.content FROM memories m
-               WHERE m.outside AND m.id IN (
-                 SELECT o.memory FROM origin o JOIN memories source ON source.id = o.item
-                 WHERE source.outside AND source.source <> 'merge')
-               ORDER BY m.id"#,
-            memories
-        );
-        Ok(rows.fetch_all(&self.pool).await?.into_iter().map(|row| (row.id, row.content)).collect())
+        uncleared_among(&mut *self.pool.acquire().await?, memories).await
     }
 
     /// Those of these versions of skills that may say what a text from outside wants, as the view `uncleared_versions`
@@ -363,6 +345,29 @@ impl Store {
         .fetch_optional(&self.pool)
         .await?)
     }
+}
+
+/// As [`Store::uncleared_among`], also within a transaction.
+pub(super) async fn uncleared_among(db: &mut SqliteConnection, memories: &[i64]) -> Result<Vec<(i64, String)>, Error> {
+    let memories = Json(memories);
+    let rows = sqlx::query!(
+        r#"WITH RECURSIVE origin(memory, item) AS (
+             SELECT value, value FROM json_each(?)
+             WHERE NOT EXISTS (SELECT 1 FROM cleared_memories WHERE id = value)
+             UNION
+             SELECT o.memory, part.item FROM origin o
+             JOIN changed made ON made.kind = 'memory' AND made.item = o.item AND made.before IS NULL
+             JOIN changes c ON c.id = made.change_id AND c.what = 'merged'
+             JOIN changed part ON part.change_id = c.id AND part.kind = 'memory' AND part.item <> o.item
+             WHERE NOT EXISTS (SELECT 1 FROM cleared_memories WHERE id = part.item))
+           SELECT m.id AS "id!", m.content FROM memories m
+           WHERE m.outside AND m.id IN (
+             SELECT o.memory FROM origin o JOIN memories source ON source.id = o.item
+             WHERE source.outside AND source.source <> 'merge')
+           ORDER BY m.id"#,
+        memories
+    );
+    Ok(rows.fetch_all(db).await?.into_iter().map(|row| (row.id, row.content)).collect())
 }
 
 #[cfg(test)]

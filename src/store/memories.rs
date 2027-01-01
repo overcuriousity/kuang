@@ -15,7 +15,7 @@ use super::decisions::{self, About, Judged};
 use super::harvests::again_at;
 use super::index::{Indexed, drop_words, set_words};
 use super::pairs::set_asked;
-use super::{Store, purged};
+use super::{Store, purged, runs, shown};
 use crate::error::Error;
 use crate::memory::valid::{purged_sameness, sameness};
 
@@ -185,7 +185,7 @@ impl Store {
             return Ok(Added::New(before));
         }
         let run = memory.asked.as_ref().map(|asked| asked.run);
-        let added = add(&mut tx, by, memory, None, now).await?;
+        let added = add(&mut tx, by, memory, None, run, now).await?;
         let known = match &added {
             Added::Known(known) if known.state == MemoryState::Active => Some(known),
             Added::New(_) | Added::Known(_) => None,
@@ -221,7 +221,7 @@ impl Store {
             quote: None,
             asked: None,
         };
-        let added = add(&mut tx, new.source, new, Some(old), now).await?;
+        let added = add(&mut tx, new.source, new, Some(old), None, now).await?;
         tx.commit().await?;
         self.nudge_librarian();
         Ok(Some(added))
@@ -292,8 +292,8 @@ impl Store {
     /// memory, whatever its state is, says the new text already. Those in `compared` then count as that, also once the
     /// change is undone. `judged` is what a judge has said about the two.
     ///
-    /// Of two that contradict each other, the one stays that the owner has stated, and otherwise the one that was learned
-    /// later. False if that one is from outside, nothing has cleared it, and the other one is not like that: then a page
+    /// Of two that contradict each other, the one stays that the owner has stated, and otherwise the one that was said
+    /// later, whenever Kuang has read it. False if that one is from outside, nothing has cleared it, and the other one is not like that: then a page
     /// could take from the owner what they have said.
     pub async fn merge(
         &self,
@@ -318,7 +318,11 @@ impl Store {
             Relation::FirstSaysAll => into(&one, &other)?,
             Relation::SecondSaysAll => into(&other, &one)?,
             Relation::Contradict => {
-                let is_one = if one.stated == other.stated { one.id > other.id } else { one.stated };
+                let is_one = if one.stated == other.stated {
+                    (said_at(&mut tx, one.id).await?, one.id) > (said_at(&mut tx, other.id).await?, other.id)
+                } else {
+                    one.stated
+                };
                 let (stays, goes) = if is_one { (&one, &other) } else { (&other, &one) };
                 if is_marked(&mut tx, stays.id).await? && !is_marked(&mut tx, goes.id).await? {
                     return Ok(false);
@@ -336,7 +340,8 @@ impl Store {
                     asked: None,
                 };
                 let state = MemoryState::Active;
-                let id = insert(&mut tx, &new, state, now).await?;
+                let said = said_at(&mut tx, one.id).await?.max(said_at(&mut tx, other.id).await?);
+                let id = insert(&mut tx, &new, state, said, now).await?;
                 let standing = Standing { state, stated, replaced_by: None };
                 let added = Changed { kind: Kind::Memory, item: id, before: None, after: written(standing)? };
                 vec![replaced(&one, id)?, replaced(&other, id)?, added]
@@ -597,18 +602,24 @@ async fn set_compared(db: &mut SqliteConnection, beside: Beside) -> Result<(), E
     Ok(())
 }
 
-/// Within a transaction. With `old`, the new memory takes its place.
+/// Within a transaction. With `old`, the new memory takes its place. `said_in` is the run in which it was said, which can
+/// be long ago.
 pub(super) async fn add(
     db: &mut SqliteConnection,
     by: Source,
     new: NewMemory,
     old: Option<Memory>,
+    said_in: Option<i64>,
     now: OffsetDateTime,
 ) -> Result<Added, Error> {
     let run = new.asked.as_ref().map(|asked| asked.run);
     let what = if old.is_some() { What::Edited } else { What::Added };
     let change = NewChange { what, by, run, undoes: None, now };
     let state = MemoryState::Active;
+    let said = match said_in {
+        Some(run) => runs::find(db, run).await?.map_or(now, |run| run.created_at),
+        None => now,
+    };
 
     let mut same = same_as(db, &new.content).await?;
     // Or nobody could correct the case of a word.
@@ -626,16 +637,20 @@ pub(super) async fn add(
         if !items.is_empty() {
             record(db, change, &items).await?;
         }
+        if said_in.is_some() || !new.source.is_automatic() {
+            say_again(db, known.id, said).await?;
+        }
         return find(db, known.id).await?.map(Added::Known).ok_or(Error::Impossible);
     }
     // What was replaced too: it was edited or merged away.
     if new.source.is_automatic()
         && let Some(gone) = same.iter().find(|memory| memory.state != MemoryState::Waiting)
+        && !(said_in.is_some() && is_said_anew(db, gone, said).await?)
     {
         return Ok(Added::Known(gone.clone()));
     }
 
-    let id = insert(db, &new, state, now).await?;
+    let id = insert(db, &new, state, said, now).await?;
     let mut give_way: Vec<&Memory> = same.iter().filter(|memory| memory.state == MemoryState::Waiting).collect();
     if let Some(old) = &old
         && give_way.iter().all(|memory| memory.id != old.id)
@@ -649,14 +664,39 @@ pub(super) async fn add(
     find(db, id).await?.map(Added::New).ok_or(Error::Impossible)
 }
 
-/// Whether it is from outside and nothing has cleared it itself.
 async fn is_marked(db: &mut SqliteConnection, id: i64) -> Result<bool, Error> {
-    let marked = sqlx::query_scalar!(
-        r#"SELECT outside AND NOT EXISTS (SELECT 1 FROM cleared_memories WHERE id = m.id) AS "is!: bool"
-           FROM memories m WHERE id = ?"#,
+    Ok(!shown::uncleared_among(db, &[id]).await?.is_empty())
+}
+
+async fn said_at(db: &mut SqliteConnection, id: i64) -> Result<OffsetDateTime, Error> {
+    let said = sqlx::query_scalar!(
+        r#"SELECT COALESCE(said_at, created_at) AS "said!: OffsetDateTime" FROM memories WHERE id = ?"#,
         id
     );
-    Ok(marked.fetch_one(db).await?)
+    Ok(said.fetch_one(db).await?)
+}
+
+/// Like a quotation no part of the state: that it was said stays true when a change is undone.
+async fn say_again(db: &mut SqliteConnection, id: i64, said: OffsetDateTime) -> Result<(), Error> {
+    if said_at(db, id).await? < said {
+        let said = said.to_offset(UtcOffset::UTC);
+        sqlx::query!("UPDATE memories SET said_at = ? WHERE id = ?", said, id).execute(db).await?;
+    }
+    Ok(())
+}
+
+/// Whether this one has lost a contradiction and was said again after what it has lost to. The same words of back then
+/// are no news, or the two would take each other's place for ever.
+async fn is_said_anew(db: &mut SqliteConnection, gone: &Memory, said: OffsetDateTime) -> Result<bool, Error> {
+    let Some(winner) = gone.replaced_by.filter(|_| gone.state == MemoryState::Replaced) else { return Ok(false) };
+    let has_lost = sqlx::query_scalar!(
+        r#"SELECT contradiction AS "is!: bool" FROM changes
+           WHERE id = (SELECT MAX(change_id) FROM changed WHERE kind = 'memory' AND item = ?)"#,
+        gone.id
+    );
+    Ok(has_lost.fetch_optional(&mut *db).await?.unwrap_or_default()
+        && said > said_at(db, winner).await?
+        && said > said_at(db, gone.id).await?)
 }
 
 /// No part of the state, so it stays when the change is undone: the owner has said it all the same.
@@ -670,9 +710,10 @@ async fn insert(
     db: &mut SqliteConnection,
     new: &NewMemory,
     state: MemoryState,
+    said: OffsetDateTime,
     now: OffsetDateTime,
 ) -> Result<i64, Error> {
-    let now = now.to_offset(UtcOffset::UTC);
+    let [said, now] = [said, now].map(|at| at.to_offset(UtcOffset::UTC));
     let (run, message, call) = match &new.asked {
         Some(Asked { run, message, call }) => (Some(run), Some(message), Some(call)),
         None => (None, None, None),
@@ -680,8 +721,8 @@ async fn insert(
     let sameness = sameness(&new.content);
     Ok(sqlx::query!(
         "INSERT INTO memories (content, sameness, state, source, stated, outside, run_id, asked_message, asked_call,
-                               quote, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                               quote, said_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         new.content,
         sameness,
         state,
@@ -692,6 +733,7 @@ async fn insert(
         message,
         call,
         new.quote,
+        said,
         now
     )
     .execute(db)

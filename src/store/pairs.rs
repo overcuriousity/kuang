@@ -17,6 +17,8 @@ use crate::evolution::rules::Act;
 
 /// After so many nights in which a model failed with a pair, it is not asked about any more.
 const MOST_TRIES: i64 = 3;
+/// The same if nobody has answered and it may not be because of the pair, such as when the only judge is away.
+const MOST_UNANSWERED: i64 = 7;
 /// A time without use is made of months in which the owner has written so many messages that memories were looked for.
 /// In any other they were away, or memory was off, so it says nothing about a memory.
 const MONTH: Duration = Duration::days(30);
@@ -84,6 +86,21 @@ impl Store {
              WHERE one = ?3 AND other = ?4 AND failed_in IS NOT ?1",
             night,
             MOST_TRIES,
+            one,
+            other
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Notes that nobody has answered about the two, which may be because the judge is away. That counts once a night too.
+    pub(crate) async fn leave_unanswered(&self, (one, other): (i64, i64), night: &str) -> Result<(), Error> {
+        sqlx::query!(
+            "UPDATE asked_pairs SET unanswered_in = ?1, unanswered = unanswered + 1, done = unanswered + 1 >= ?2
+             WHERE one = ?3 AND other = ?4 AND unanswered_in IS NOT ?1",
+            night,
+            MOST_UNANSWERED,
             one,
             other
         )

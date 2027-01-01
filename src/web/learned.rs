@@ -272,11 +272,11 @@ pub(super) fn origin(source: Source) -> &'static str {
     source = "<div class=\"oc-notice oc-notice--success\" role=\"status\"\
               {% if merge.is_none() %} data-oc-autohide=\"{{ UNDO_MS }}\"{% endif %}>\
               {{ Icon::Success }}<span class=\"oc-notice__text\">{{ text }}\
-              {% if let Some((memory, others)) = merge %}{% if !ended %}.{% endif %} Memory {{ memory }} had taken the place of {{ others }}.{% endif %}</span>\
+              {% if let Some(merge) = merge %}{% if !ended %}.{% endif %} {{ merge.told }}.{% endif %}</span>\
               {% if can_undo %}<form method=\"post\" action=\"/changes/{{ id }}/undo\">\
               <button type=\"submit\" class=\"oc-btn\">Undo</button></form>{% endif %}\
-              {% if merge.is_some() %}<form method=\"post\" action=\"/changes/{{ id }}/merge\">\
-              <button type=\"submit\" class=\"oc-btn\">Undo the merge instead</button></form>{% endif %}</div>\n",
+              {% if let Some(merge) = merge %}<form method=\"post\" action=\"/changes/{{ id }}/merge\">\
+              <button type=\"submit\" class=\"oc-btn\">{{ merge.way_back }}</button></form>{% endif %}</div>\n",
     ext = "html"
 )]
 struct Done {
@@ -285,8 +285,23 @@ struct Done {
     /// With the full stop of a memory that is quoted in it.
     ended: bool,
     can_undo: bool,
-    /// The memory that this has put out of use, and those that a merge had put out of use for it.
-    merge: Option<(i64, String)>,
+    /// Of the memory that this has put out of use.
+    merge: Option<Before>,
+}
+
+/// Another change had put others out of use for a memory.
+struct Before {
+    told: String,
+    /// Undoes both.
+    way_back: &'static str,
+}
+
+impl From<MergeBehind> for Before {
+    fn from(MergeBehind { memory, instead_of, is_contradiction, .. }: MergeBehind) -> Self {
+        let others = others(&instead_of, is_contradiction);
+        let way_back = if is_contradiction { "Bring both back" } else { "Undo the merge instead" };
+        Self { told: format!("Memory {memory} had taken the place of {others}"), way_back }
+    }
 }
 
 /// Nothing for a change that was undone since, or that never was.
@@ -306,14 +321,14 @@ pub(super) async fn done(st: &AppState, ctx: &Ctx, change: i64) -> Result<Html, 
     };
     // Undoing that would only be the thing itself again, and the log offers it.
     let can_undo = change.undoes.is_none() && later.is_none() && !is_gone;
-    let merge =
-        merge.filter(|_| later.is_none()).map(|MergeBehind { memory, instead_of, .. }| (memory, others(&instead_of)));
+    let merge = merge.filter(|_| later.is_none()).map(Before::from);
     Ok(Html::render(&Done { id: change.id, ended: text.ends_with(".'"), text: visible(&text), can_undo, merge }))
 }
 
 /// `memory 3, which is not in use either`
-fn others(memories: &[i64]) -> String {
+fn others(memories: &[i64], is_contradiction: bool) -> String {
     match memories {
+        [one] if is_contradiction => format!("memory {one}, which contradicts it and is not in use either"),
         [one] => format!("memory {one}, which is not in use either"),
         many => {
             let many: Vec<String> = many.iter().map(|id| format!("memory {id}")).collect();

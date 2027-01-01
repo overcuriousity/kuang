@@ -509,8 +509,18 @@ async fn the_log_says_that_two_have_contradicted_each_other() {
         &g.page("/memories").await,
         &["Contradiction resolved by", "lives in Leeds", &format!("/changes/{change}/undo")],
     );
-    g.done(&format!("/changes/{change}/undo"), "").await;
-    assert_eq!(state(&g, one).await, MemoryState::Active);
+    let page = g.page("/memories").await;
+    has(item(&page, &format!("memory-{other}")), &["Bring back what it contradicts"]);
+    assert!(!page.contains("Undo the merge"));
+
+    let page = g.done(&format!("/memories/{other}/delete"), "").await;
+    let deleted = g.last_change().await;
+    let told =
+        format!("Memory {other} had taken the place of memory {one}, which contradicts it and is not in use either");
+    has(notices(&page), &[&told, "Bring both back", &format!("/changes/{deleted}/merge")]);
+    assert!(!notices(&page).contains("merge instead"));
+    g.done(&format!("/changes/{deleted}/merge"), "").await;
+    assert_eq!((state(&g, one).await, state(&g, other).await), (MemoryState::Active, MemoryState::Active));
 }
 
 #[tokio::test]

@@ -6,13 +6,14 @@ mod support;
 
 use std::collections::BTreeSet;
 use std::hash::BuildHasher;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use serde_json::{Value, json};
-use sqlx::SqlitePool;
+use sqlx::sqlite::SqliteConnectOptions;
+use sqlx::{Connection, SqliteConnection, SqlitePool};
 use support::model_server::{ModelServer, Reply};
-use support::server::{ABREAST, Server, assert_at_rest, database, numbers, texts};
+use support::server::{ABREAST, LONGEST, Server, assert_at_rest, database, numbers, texts};
 use time::OffsetDateTime;
 
 /// Everything else that asks a model is off, and so are the merges by day, for which there are no vectors.
@@ -26,17 +27,41 @@ const OLD_OTHERS: u32 = 120;
 /// Of each two, the first one says all that the second one says.
 const SAME: u32 = 8;
 
-/// The parts of a night in which something takes long enough to be killed in it.
-const PARTS: [&str; 11] =
-    ["runs", "checks", "stale", "memories", "skills", "tasks", "sent", "received", "files", "contents", "pairs"];
+/// In each part, what is held after so many of the things that it is about have been dealt with. What only looks at files
+/// writes nothing of its own, so there it is the note that the part is done.
+const PARTS: [(&str, &str, &str, u32); 14] = [
+    ("questions", LEAVES, "", 1),
+    ("runs", "UPDATE OF emptied_at ON runs", "(SELECT COUNT(*) FROM runs WHERE emptied_at IS NOT NULL) =", 100),
+    ("checks", "DELETE ON checks", "121 - (SELECT COUNT(*) FROM checks) =", 100),
+    ("stale", "INSERT ON acts", "(SELECT COUNT(*) FROM acts) =", 35),
+    (
+        "memories",
+        "UPDATE OF purged_at ON memories",
+        "(SELECT COUNT(*) FROM memories WHERE purged_at IS NOT NULL) =",
+        35,
+    ),
+    ("skills", "UPDATE OF purged_at ON skills", "(SELECT COUNT(*) FROM skills WHERE purged_at IS NOT NULL) =", 100),
+    ("tasks", "UPDATE OF purged_at ON tasks", "(SELECT COUNT(*) FROM tasks WHERE purged_at IS NOT NULL) =", 100),
+    ("sent", "DELETE ON outbox", "121 - (SELECT COUNT(*) FROM outbox) =", 100),
+    ("received", "DELETE ON received", "121 - (SELECT COUNT(*) FROM received) =", 100),
+    ("files", "DELETE ON files", "61 - (SELECT COUNT(*) FROM files) =", 50),
+    ("inbox", LEAVES, "", 1),
+    ("contents", LEAVES, "", 1),
+    ("notes", LEAVES, "", 1),
+    ("pairs", "INSERT ON decisions", "(SELECT COUNT(*) FROM decisions WHERE question = 'relation') =", SAME),
+];
+const LEAVES: &str = "UPDATE OF job ON nights";
 
-/// After three answers about pairs, saving the next one takes longer than the test, in the middle of its transaction. A
-/// trigger cannot have the query itself.
-const HOLD: &str = "CREATE VIEW long_time AS
-      WITH RECURSIVE number(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM number LIMIT 100000000000) SELECT MAX(i) AS i FROM number;
-    CREATE TRIGGER hold BEFORE INSERT ON decisions
-      WHEN NEW.question = 'relation' AND (SELECT COUNT(*) FROM decisions WHERE question = 'relation') = 3
-    BEGIN SELECT i FROM long_time; END;";
+/// Takes longer than the test, in the middle of a transaction. A trigger cannot have the query itself.
+fn hold(part: &str, event: &str, count: &str, after: u32) -> String {
+    let when =
+        if event == LEAVES { format!("OLD.job = '{part}' AND NEW.job <> OLD.job") } else { format!("{count} {after}") };
+    format!(
+        "CREATE VIEW long_time AS WITH RECURSIVE number(i) AS (
+           SELECT 1 UNION ALL SELECT i + 1 FROM number LIMIT 100000000000) SELECT MAX(i) AS i FROM number;
+         CREATE TRIGGER hold BEFORE {event} WHEN {when} BEGIN SELECT i FROM long_time; END;"
+    )
+}
 
 /// What there must never be, whenever the server is killed.
 const HALF_DONE: [(&str, &str); 9] = [
@@ -217,53 +242,52 @@ fn chance() -> f64 {
     f64::from(u32::try_from(random >> 32).unwrap()) / f64::from(u32::MAX)
 }
 
-/// The part that the night had come to.
-async fn killed_in(part: &'static str) -> String {
+/// So long nobody but the one that is held keeps the database to itself.
+const HELD: Duration = Duration::from_millis(500);
+
+async fn killed_in((part, event, count, most): (&'static str, &'static str, &'static str, u32)) {
     let endpoint = ModelServer::start().await;
     endpoint.follow(model);
     let server = Server::with(&endpoint, NIGHT).await;
     fill(&server).await;
-    if part == "pairs" {
-        let pool = database(&server.file(), false).await;
-        sqlx::raw_sql(HOLD).execute(&pool).await.unwrap();
-        pool.close().await;
-    }
-    let mut running = server.start().await;
-    let pool = database(&server.file(), true).await;
-    let at = "SELECT job FROM nights WHERE ended_at IS NULL";
-    let place = |job: &str| ORDER.iter().position(|name| *name == job).unwrap();
-    let started = std::time::Instant::now();
-    while texts(&pool, at).await.first().is_none_or(|job| place(job) < place(part)) {
-        assert!(started.elapsed() < Duration::from_secs(60), "the night does not come to {part}");
-        tokio::time::sleep(Duration::from_micros(200)).await;
-    }
-    let mut wait = Duration::from_millis(40).mul_f64(chance());
-    if part == "pairs" {
-        while numbers(&pool, "SELECT COUNT(*) FROM decisions WHERE question = 'relation'").await != [3] {
-            assert!(started.elapsed() < Duration::from_secs(60), "the night does not come to the third pair");
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        // An answer takes 30 ms.
-        wait = Duration::from_secs(1);
-    }
+    let after = (f64::from(most) * chance()).floor().min(f64::from(most - 1)) as u32;
+    let about = format!("killed in {part} after {after}");
+    let pool = database(&server.file(), false).await;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(hold(part, event, count, after))).execute(&pool).await.unwrap();
     pool.close().await;
-    tokio::time::sleep(wait).await;
+
+    let mut running = server.start().await;
+    let options = SqliteConnectOptions::new().filename(server.file()).busy_timeout(Duration::ZERO);
+    let mut outside = SqliteConnection::connect_with(&options).await.unwrap();
+    let started = Instant::now();
+    let mut free = Instant::now();
+    while free.elapsed() < HELD {
+        assert!(started.elapsed() < LONGEST, "nothing is held: {about}");
+        let at = sqlx::query_scalar("SELECT job FROM nights WHERE ended_at IS NULL");
+        let at: Option<String> = at.fetch_optional(&mut outside).await.unwrap();
+        if at.as_deref() != Some(part) {
+            free = Instant::now();
+        } else if sqlx::raw_sql("BEGIN IMMEDIATE").execute(&mut outside).await.is_ok() {
+            sqlx::raw_sql("ROLLBACK").execute(&mut outside).await.unwrap();
+            free = Instant::now();
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // Before the kill: the last one to leave would put the log of the database in order.
+    outside.close().await.unwrap();
     running.kill().unwrap();
     running.wait().unwrap();
 
     let pool = server.left_behind(true).await;
-    let reached = texts(&pool, "SELECT job FROM nights WHERE day <> 'before'").await.remove(0);
-    let about = format!("killed in {reached}");
+    assert_eq!(texts(&pool, "SELECT job FROM nights WHERE day <> 'before'").await, [part], "{about}");
     assert_whole(&server, &pool, &about).await;
-    pool.close().await;
-
     if part == "pairs" {
-        assert_eq!(reached, part);
-        let pool = database(&server.file(), false).await;
-        assert_eq!(numbers(&pool, "SELECT COUNT(*) FROM changes WHERE what = 'merged'").await, [3]);
-        sqlx::raw_sql("DROP TRIGGER hold; DROP VIEW long_time").execute(&pool).await.unwrap();
-        pool.close().await;
+        assert_eq!(numbers(&pool, "SELECT COUNT(*) FROM changes WHERE what = 'merged'").await, [i64::from(after)]);
     }
+    pool.close().await;
+    let pool = database(&server.file(), false).await;
+    sqlx::raw_sql("DROP TRIGGER hold; DROP VIEW long_time").execute(&pool).await.unwrap();
+    pool.close().await;
 
     let mut last = server.start().await;
     let report = server.ask("night", Some(json!({}))).await;
@@ -298,32 +322,9 @@ async fn killed_in(part: &'static str) -> String {
         .map(|file| file.unwrap().file_name())
         .collect();
     assert_eq!(names, BTreeSet::from([content(OLD_FILES).into()]), "{about}");
-    reached
 }
 
-/// As `night.rs` goes through them.
-const ORDER: [&str; 14] = [
-    "questions",
-    "runs",
-    "checks",
-    "stale",
-    "memories",
-    "skills",
-    "tasks",
-    "sent",
-    "received",
-    "files",
-    "inbox",
-    "contents",
-    "notes",
-    "pairs",
-];
-
 #[tokio::test]
-async fn a_night_survives_a_kill_at_any_moment() {
-    let reached: BTreeSet<String> =
-        futures_util::stream::iter(PARTS).map(killed_in).buffer_unordered(ABREAST).collect().await;
-    // Some parts are over before the kill comes, but they are not all the same.
-    assert!(reached.len() >= 3, "{reached:?}");
-    eprintln!("killed in {reached:?}");
+async fn a_night_survives_a_kill_in_each_of_its_parts() {
+    futures_util::stream::iter(PARTS).map(killed_in).buffer_unordered(ABREAST).collect::<Vec<()>>().await;
 }

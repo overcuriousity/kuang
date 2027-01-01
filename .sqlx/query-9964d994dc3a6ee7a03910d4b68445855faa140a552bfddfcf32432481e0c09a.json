@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "WITH RECURSIVE origin(memory, item) AS (\n             SELECT value, value FROM json_each(?)\n             WHERE NOT EXISTS (SELECT 1 FROM cleared_memories WHERE id = value)\n             UNION\n             SELECT o.memory, part.item FROM origin o\n             JOIN changed made ON made.kind = 'memory' AND made.item = o.item AND made.before IS NULL\n             JOIN changes c ON c.id = made.change_id AND c.what = 'merged'\n             JOIN changed part ON part.change_id = c.id AND part.kind = 'memory' AND part.item <> o.item\n             WHERE NOT EXISTS (SELECT 1 FROM cleared_memories WHERE id = part.item))\n           SELECT m.id AS \"id!\", m.content FROM memories m\n           WHERE m.outside AND m.id IN (\n             SELECT o.memory FROM origin o JOIN memories source ON source.id = o.item\n             WHERE source.outside AND source.source <> 'merge')\n           ORDER BY m.id",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "memories",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "content",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "memories",
+            "name": "content"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "9964d994dc3a6ee7a03910d4b68445855faa140a552bfddfcf32432481e0c09a"
+}

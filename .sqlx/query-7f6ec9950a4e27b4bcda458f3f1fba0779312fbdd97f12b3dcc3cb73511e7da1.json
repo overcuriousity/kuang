@@ -1,0 +1,45 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT c.item AS \"memory!: i64\", MAX(c.change_id) AS \"change!: i64\",\n                  h.contradiction AS \"is_contradiction!: bool\"\n           FROM changed c JOIN changes h ON h.id = c.change_id\n           WHERE c.kind = 'memory' AND c.item IN (SELECT value FROM json_each(?)) AND h.what = 'merged'\n             AND c.after ->> 'state' = 'active' AND NOT EXISTS (SELECT 1 FROM changes WHERE undoes = h.id)\n           GROUP BY c.item",
+  "describe": {
+    "columns": [
+      {
+        "name": "memory!: i64",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "changed",
+            "name": "item"
+          }
+        }
+      },
+      {
+        "name": "change!: i64",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "is_contradiction!: bool",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "changes",
+            "name": "contradiction"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      true,
+      false,
+      true
+    ]
+  },
+  "hash": "7f6ec9950a4e27b4bcda458f3f1fba0779312fbdd97f12b3dcc3cb73511e7da1"
+}

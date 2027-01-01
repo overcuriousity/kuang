@@ -211,14 +211,14 @@ impl Nights {
     ///
     /// Who has lost the answer and asks again with the same key gets what that night has done, also if it has ended.
     pub(crate) async fn done(&self, longest: StdDuration, key: Option<String>, nudge: impl FnOnce()) -> NightReport {
-        if let Some(key) = &key {
-            let asked = self.0.borrow();
-            if asked.answered.0.contains(key) {
-                return asked.answered.1.clone();
-            }
-        }
         let (mut until, mut before) = (Instant::now(), 0);
-        self.0.send_modify(|asked| {
+        let mut answered = None;
+        // All at once, or the night that has the key could end between looking for it and asking for another one.
+        self.0.send_if_modified(|asked| {
+            if key.as_ref().is_some_and(|key| asked.answered.0.contains(key)) {
+                answered = Some(asked.answered.1.clone());
+                return false;
+            }
             until = asked.until.filter(|until| *until > Instant::now()).unwrap_or_else(|| {
                 asked.begun = false;
                 asked.keys.clear();
@@ -228,7 +228,11 @@ impl Nights {
             asked.keys.extend(key);
             asked.woken = true;
             before = asked.ended;
+            true
         });
+        if let Some(answered) = answered {
+            return answered;
+        }
         nudge();
         let mut changes = self.0.subscribe();
         let ended = tokio::time::timeout_at(until, changes.wait_for(|asked| asked.ended > before));
@@ -362,6 +366,11 @@ impl Housekeeping {
         // It has its day from the clock all the same, so that a stop loses nothing of it.
         if is_asked {
             store.reopen_night(&night.day, Part::Questions.name()).await?;
+            // What has come since they were listed is a part of it too.
+            *self.names.lock().await = None;
+            if let Some(pairs) = &self.parts.pairs {
+                pairs.begin_again().await;
+            }
             nights.begin();
         }
         Ok(Step::Do(night.day, part.unwrap_or(Part::Questions)))

@@ -292,7 +292,10 @@ async fn needed(db: &mut SqliteConnection, now: OffsetDateTime) -> Result<Needed
              WHERE purged_at IS NULL AND (status <> 'completed' OR julianday(ended_at) > julianday(?3)))
            SELECT x.run_id AS "run!: i64" FROM drafts d JOIN draft_runs x ON x.draft_id = d.id
            LEFT JOIN skill_versions v ON v.id = d.version_id LEFT JOIN skills s ON s.id = v.skill_id
-           WHERE d.status = 'trying' OR s.id IS NOT NULL AND s.purged_at IS NULL AND v.state <> 'rejected'
+           WHERE d.status = 'trying' OR s.id IS NOT NULL AND s.purged_at IS NULL AND (v.state <> 'rejected' OR EXISTS (
+             SELECT 1 FROM changed c CROSS JOIN changes h ON h.id = c.change_id
+             WHERE c.kind = 'version' AND c.item = v.id AND c.after ->> 'state' = 'rejected'
+               AND julianday(h.created_at) > julianday(?3)))
            UNION SELECT run_id FROM cases INDEXED BY cases_active WHERE state = 'active' AND run_id IS NOT NULL
            UNION SELECT x.run_id FROM at_hand s CROSS JOIN skill_reads x ON x.version_id = s.version
              WHERE x.run_id > MAX(

@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT COALESCE(said_at, created_at) AS \"said!: OffsetDateTime\" FROM memories WHERE id = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "said!: OffsetDateTime",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "0fdb503ba42cf0af9a8eb3ef490b6dd5342f16df7c87915f29925c86e590746e"
+}

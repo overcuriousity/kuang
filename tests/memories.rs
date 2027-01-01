@@ -239,8 +239,8 @@ fn judged(answer: &str) -> Judged {
 async fn an_answer_is_saved_with_the_memory_that_it_is_about() {
     let t = store().await;
     let thread = t.store.thread(t.user, Some("a"), Origin::Web).await.unwrap().id;
-    let run = sqlx::query("INSERT INTO runs (thread_id, kind, status, created_at) VALUES (?, 'chat', 'done', '')");
-    let run = run.bind(thread).execute(&t.pool).await.unwrap().last_insert_rowid();
+    let run = sqlx::query("INSERT INTO runs (thread_id, kind, status, created_at) VALUES (?, 'chat', 'done', ?)");
+    let run = run.bind(thread).bind(now()).execute(&t.pool).await.unwrap().last_insert_rowid();
     let by = |call: &str, content: &str| {
         let asked = Asked { run, message: 7, call: call.to_owned() };
         NewMemory { asked: Some(asked), ..from_outside(content) }
@@ -302,8 +302,8 @@ async fn an_edit_to_what_another_memory_says_leaves_that_one() {
 async fn the_same_call_adds_one_memory() {
     let t = store().await;
     let thread = t.store.thread(t.user, Some("a"), Origin::Web).await.unwrap().id;
-    let run = sqlx::query("INSERT INTO runs (thread_id, kind, status, created_at) VALUES (?, 'chat', 'done', '')");
-    let run = run.bind(thread).execute(&t.pool).await.unwrap().last_insert_rowid();
+    let run = sqlx::query("INSERT INTO runs (thread_id, kind, status, created_at) VALUES (?, 'chat', 'done', ?)");
+    let run = run.bind(thread).bind(now()).execute(&t.pool).await.unwrap().last_insert_rowid();
     let by = |call: &str, content: &str| {
         let asked = Asked { run, message: 7, call: call.to_owned() };
         NewMemory { asked: Some(asked), ..noted(content) }

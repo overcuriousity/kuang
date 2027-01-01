@@ -52,7 +52,7 @@
     <form method="post" action="/memories/{{ memory.id }}/delete"><button type="submit" class="oc-btn">Delete<span class="oc-sr-only"> memory {{ memory.id }}</span></button></form>
     {%- endif %}
     {%- if let Some(merge) = memory.merge %}
-    <form method="post" action="/changes/{{ merge }}/undo"><button type="submit" class="oc-btn">Undo the merge<span class="oc-sr-only"> into memory {{ memory.id }}</span></button></form>
+    <form method="post" action="/changes/{{ merge.change }}/undo"><button type="submit" class="oc-btn">{% if merge.is_contradiction %}Bring back what it contradicts<span class="oc-sr-only">, next to memory {{ memory.id }}</span>{% else %}Undo the merge<span class="oc-sr-only"> into memory {{ memory.id }}</span>{% endif %}</button></form>
     {%- endif %}
     {%- if memory.is_gone %}
     <form method="post" action="/memories/{{ memory.id }}/restore"><button type="submit" class="oc-btn">Bring back<span class="oc-sr-only"> memory {{ memory.id }}</span></button></form>
