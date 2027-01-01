@@ -19,6 +19,8 @@ const SET: &str = "Now it is set.";
 /// Makes the judge so slow that a stop and a rating arrive during a check. In a build for tests, only to find out whose
 /// token it is takes a request half a second.
 const LEISURELY: &str = "No hurry.";
+/// Slower still, for a rating, which has to be saved before the check is over, also on a busy machine.
+const UNHURRIED: &str = "No hurry at all.";
 const LOOKED: &str = "I have looked at the garden.";
 const DUG: &str = "The hole is dug.";
 
@@ -63,6 +65,8 @@ fn claimant(request: &Value) -> (Duration, Reply) {
         let evidence = content(last);
         if evidence.contains(LEISURELY) {
             wait = Duration::from_millis(2000);
+        } else if evidence.contains(UNHURRIED) {
+            wait = Duration::from_millis(6000);
         }
         let judged = evidence.split(" to judge]\n").nth(1).unwrap_or_default();
         let verdict = |question: &String| {
@@ -535,7 +539,7 @@ async fn a_stop_during_a_check_is_kept_or_forgotten_by_a_kill_but_never_half_don
 
 #[tokio::test]
 async fn a_rating_during_a_check_outlives_a_kill_unless_a_correction_follows() {
-    let text = format!("{} {LEISURELY}", Story::Corrected.asked());
+    let text = format!("{} {UNHURRIED}", Story::Corrected.asked());
     for (check, rated) in [(FIRST_CHECK, "unknown"), (SECOND_CHECK, "met")] {
         let model = ModelServer::start().await;
         let (server, mut first, thread, _) = Server::told(&model, &text, &[]).await;
