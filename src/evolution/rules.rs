@@ -206,11 +206,22 @@ pub const FORECAST_OTHERS: u32 = 4;
 /// After fewer checks nothing is decided about a prediction.
 pub const FORECAST_FEWEST: u32 = 10;
 
-/// How certain it must be that a prediction does better than its base rate before it gets into prompts...
-pub const FORECAST_KEPT: f64 = 0.95;
+/// How certain it must be that a prediction does better than its base rate before it gets into prompts. The plan asks for 95%,
+/// but with that more than one in ten about every day would be kept although it is worth nothing, if the owner writes little...
+pub const FORECAST_KEPT: f64 = 0.97;
 
 /// ...and that it may, or it is dropped.
 pub const FORECAST_DROPPED: f64 = 0.8;
+
+/// What is still undecided after so many checks is dropped...
+pub const FORECAST_UNDECIDED: u32 = 80;
+
+/// ...and after so many days, however few of them counted.
+pub const FORECAST_OLDEST: i32 = 180;
+
+/// How many predictions are checked at most before they are kept or dropped. Each more is one more chance for one without any
+/// worth.
+pub const FORECAST_OPEN: usize = 10;
 
 /// So many of its newest checks decide whether one that is kept stays. With 20, every second one that is only somewhat better
 /// than its base rate would be lost within a year (`tests/forecasts.rs`).
@@ -251,12 +262,14 @@ pub fn outlook(checks: &[Checked], is_kept: bool) -> Option<Outlook> {
     let rate = mean(|check| f64::from(check.others_hit) / f64::from(check.others.max(1)));
     let others = mean(|check| f64::from(check.others));
     let base = Counts { good: rate * others, bad: (1.0 - rate) * others };
-    let certainty = better(base, Counts { good: hits, bad: f64::from(look) - hits });
-    Some(Outlook {
-        certainty,
-        is_kept: certainty >= FORECAST_KEPT || is_kept && certainty >= FORECAST_DROPPED,
-        is_dropped: certainty < FORECAST_DROPPED,
-    })
+    // `better` begins with one good and one bad one on each side. For ten checks that is much, and speaks for what seldom
+    // happens. To begin with two that went as the others did speaks for what happens most of the time. So both have to say it.
+    let misses = f64::from(look) - hits;
+    let as_others = Counts { good: hits + 2.0 * rate - 1.0, bad: misses + 2.0 * (1.0 - rate) - 1.0 };
+    let certainty = better(base, Counts { good: hits, bad: misses }).min(better(base, as_others));
+    let stays = certainty >= FORECAST_KEPT || is_kept && certainty >= FORECAST_DROPPED;
+    let is_over = checks.len() >= FORECAST_UNDECIDED as usize;
+    Some(Outlook { certainty, is_kept: stays, is_dropped: certainty < FORECAST_DROPPED || !stays && is_over })
 }
 
 /// Between these the numbers of a recipe lie.

@@ -1,0 +1,50 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT r.thread_id AS thread, e.run_id AS \"run!\", e.day FROM expected e INDEXED BY expected_forecast\n             CROSS JOIN runs r ON r.id = e.run_id WHERE e.forecast_id = ? AND e.day >= ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "thread",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "thread_id"
+          }
+        }
+      },
+      {
+        "name": "run!",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "expected",
+            "name": "run_id"
+          }
+        }
+      },
+      {
+        "name": "day",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "expected",
+            "name": "day"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      null,
+      false
+    ]
+  },
+  "hash": "afea075c9864f2ec753d3ac4b59085cbca1ddc4686ab4579d670295030eb4723"
+}

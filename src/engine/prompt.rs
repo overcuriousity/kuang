@@ -450,9 +450,8 @@ impl ForecastList {
                 Ordering::Equal => "Today",
                 Ordering::Greater => "Tomorrow",
             };
-            let (from, to) = (form.from.strftime("%H:%M"), form.to.strftime("%H:%M"));
             let text = without_headings(&without_marks(&readable(&form.text)));
-            format!("\n- {day} from {from} to {to}: {text} (expected, not certain)")
+            format!("\n- {day}: {text} (expected, not certain)")
         };
         let lines: String = expected.iter().map(line).collect();
         (!lines.is_empty()).then(|| Self { text: format!("{}{lines}", Self::HEADING) })

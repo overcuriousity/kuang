@@ -1084,6 +1084,7 @@ async fn neither_the_keeper_nor_a_run_reads_through_all_that_has_ever_run() {
         "messages_said",
         "tasks_by_hand",
         "forecasts_",
+        "expected_forecast",
     ];
     let names_other = |query: &str| {
         let named = query.split("INDEXED BY ").skip(1).filter_map(|rest| rest.split_whitespace().next());

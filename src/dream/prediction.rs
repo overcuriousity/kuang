@@ -14,30 +14,35 @@ use super::{Event, Form, Material, Phase, PhaseName, Written};
 use crate::background::when::{clock, local_time};
 use crate::engine::prompt::zoned;
 use crate::error::Error;
+use crate::evolution::rules::FORECAST_OPEN;
 use crate::memory::alike::Aim;
 use crate::store::Store;
-use crate::tools::path::readable;
 
 /// With fewer days nothing could be said of a weekday.
 const FEWEST_DAYS: usize = 7;
 /// What is expected has to have happened so often in its period, in the days that were looked at.
 const FEWEST_EVENTS: usize = 5;
+/// On so many days. One evening with five messages is none that comes again.
+const FEWEST_EVENT_DAYS: usize = 3;
 /// In minutes. A longer one leaves no other time of the same length in the day.
 const LENGTHS: std::ops::RangeInclusive<i64> = 60..=12 * 60;
 const MOST_WORDS: usize = 5;
 /// How many topics the model is given, and for each of them how many hours.
 const TOPICS: usize = 15;
 const TOPIC_HOURS: usize = 5;
+/// Among so many of the most frequent words they are looked for.
+const CANDIDATES: usize = 300;
 /// A word that a larger part of the messages have is no topic.
 const FREQUENT: usize = 3;
 const MOST_KNOWN: usize = 30;
-const TEXT_CHARS: usize = 200;
 
 pub struct Prediction {
     pub store: Store,
     /// The username in `app.owner`.
     pub owner: String,
     pub timezone: String,
+    /// That of the settings, for the sentence.
+    pub language: String,
 }
 
 impl Phase for Prediction {
@@ -46,6 +51,10 @@ impl Phase for Prediction {
     }
 
     async fn material(&self, recipe: &Recipe, night: Date) -> Result<Result<Material, String>, Error> {
+        // Nothing of an answer could be saved.
+        if self.store.undecided_forecasts().await? >= FORECAST_OPEN {
+            return Ok(Err(format!("The {FORECAST_OPEN} that are still checked come first.")));
+        }
         let (zone, days_back) = (self.zone(), recipe.settings.days_back);
         let since = night.checked_sub(i64::from(days_back).days()).map_err(|_| Error::Impossible)?;
         let mut said = said_since(&self.store, &self.owner, since, &zone, true).await?;
@@ -76,7 +85,7 @@ impl Phase for Prediction {
 
     fn read(&self, answer: &Value, material: &Material) -> Vec<Written> {
         let given = answer["predictions"].as_array().into_iter().flatten();
-        given.filter_map(|given| form(given, &material.said)).map(Written::Forecast).collect()
+        given.filter_map(|given| form(given, &material.said, &self.language)).map(Written::Forecast).collect()
     }
 }
 
@@ -129,23 +138,11 @@ fn counted(said: &[Said], days: &BTreeSet<Date>, tasks: &Hours, known: &[String]
         text.push_str(&format!("\n- {} (wrote on {written} of them): {hours}", name_of(weekday)));
     }
 
-    let mut topics: HashMap<&str, (usize, Hours)> = HashMap::new();
-    for said in said {
-        for word in said.about.telling() {
-            let (count, hours) = topics.entry(word).or_default();
-            *count += 1;
-            hours.add(said.at.date().weekday(), said.at.hour());
-        }
-    }
-    let mut topics: Vec<_> = topics
-        .into_iter()
-        .filter(|(_, (count, _))| *count >= FEWEST_EVENTS && *count * FREQUENT <= said.len())
-        .collect();
-    topics.sort_unstable_by_key(|(word, (count, _))| (std::cmp::Reverse(*count), *word));
+    let topics = topics(said);
     if !topics.is_empty() {
         text.push_str("\n\n# Messages with a word in them, and the hours with the most of them\n");
     }
-    for (word, (count, hours)) in topics.into_iter().take(TOPICS) {
+    for (word, count, hours) in topics {
         text.push_str(&format!("\n- {}: {count}; {}", json!(word), hours.most(TOPIC_HOURS)));
     }
     if !tasks.0.is_empty() {
@@ -159,8 +156,43 @@ fn counted(said: &[Said], days: &BTreeSet<Date>, tasks: &Hours, known: &[String]
     text
 }
 
+/// The words that come up most, without those that are in most messages. All forms of a word count as one, as they do when a
+/// prediction is checked.
+fn topics(said: &[Said]) -> Vec<(&str, usize, Hours)> {
+    let mut places: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (place, said) in said.iter().enumerate() {
+        for word in said.about.telling() {
+            places.entry(word).or_default().push(place);
+        }
+    }
+    let mut words: Vec<(&str, Aim, Vec<usize>)> =
+        places.into_iter().map(|(word, places)| (word, Aim::of(word), places)).collect();
+    words.sort_unstable_by(|(a, _, one), (b, _, other)| (other.len(), a).cmp(&(one.len(), b)));
+    let mut topics: Vec<(&str, usize, Hours)> = Vec::new();
+    let mut taken: Vec<&Aim> = Vec::new();
+    for (word, aim, _) in words.iter().take(CANDIDATES) {
+        if taken.iter().any(|taken| taken.has_word_of(aim)) {
+            continue;
+        }
+        taken.push(aim);
+        let forms = words.iter().filter(|(_, other, _)| other.has_word_of(aim));
+        let places: BTreeSet<usize> = forms.flat_map(|(_, _, places)| places.iter().copied()).collect();
+        if places.len() < FEWEST_EVENTS || places.len() * FREQUENT > said.len() {
+            continue;
+        }
+        let mut hours = Hours::default();
+        for at in places.iter().map(|place| said[*place].at) {
+            hours.add(at.date().weekday(), at.hour());
+        }
+        topics.push((word, places.len(), hours));
+    }
+    topics.sort_by_key(|(_, count, _)| std::cmp::Reverse(*count));
+    topics.truncate(TOPICS);
+    topics
+}
+
 /// What the model has written, if code can check it and it has happened often enough.
-fn form(given: &Value, said: &[Said]) -> Option<Form> {
+fn form(given: &Value, said: &[Said], language: &str) -> Option<Form> {
     let what: Event = serde_json::from_value(given["what"].clone()).ok()?;
     let strings = |name: &str| -> Option<Vec<&str>> { given[name].as_array()?.iter().map(Value::as_str).collect() };
     let words = if what == Event::Topic { topic(&strings("words")?, said)? } else { Vec::new() };
@@ -173,12 +205,11 @@ fn form(given: &Value, said: &[Said]) -> Option<Form> {
         "24:00" => clock("00:00").ok(),
         time => clock(time).ok(),
     };
-    let text = readable(given["text"].as_str()?);
-    let form = Form { what, words, weekdays, from: time("from")?, to: time("to")?, text };
-    let happened = form.events(said).into_iter().filter(|at| form.covers(*at)).count();
-    let fits =
-        LENGTHS.contains(&form.minutes()) && form.text.chars().count() <= TEXT_CHARS && happened >= FEWEST_EVENTS;
-    fits.then_some(form)
+    let form = Form { what, words, weekdays, from: time("from")?, to: time("to")?, text: String::new() };
+    let happened: Vec<_> = form.events(said, &[]).into_iter().filter(|at| form.covers(*at)).collect();
+    let on: BTreeSet<Date> = happened.iter().map(|at| at.date()).collect();
+    let fits = LENGTHS.contains(&form.minutes()) && happened.len() >= FEWEST_EVENTS && on.len() >= FEWEST_EVENT_DAYS;
+    fits.then(|| Form { text: form.sentence(language), ..form })
 }
 
 /// The words in the form in which they are compared. Nothing if one of them is none that says something, or nobody wrote it.
@@ -205,14 +236,13 @@ fn schema() -> Value {
         "type": "object", "required": ["predictions"], "additionalProperties": false,
         "properties": {"predictions": {"type": "array", "items": {
             "type": "object", "additionalProperties": false,
-            "required": ["what", "words", "weekdays", "from", "to", "text"],
+            "required": ["what", "words", "weekdays", "from", "to"],
             "properties": {
                 "what": {"type": "string", "enum": ["message", "topic"]},
                 "words": {"type": "array", "items": {"type": "string"}},
                 "weekdays": {"type": "array", "items": {"type": "string", "enum": weekdays}},
                 "from": {"type": "string"},
                 "to": {"type": "string"},
-                "text": {"type": "string"},
             },
         }}},
     })

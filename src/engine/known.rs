@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use jiff::civil::Date;
-use time::OffsetDateTime;
+use time::{Duration, OffsetDateTime};
 
 use crate::dream::forecasts::coming;
 use crate::engine::advance::{Engine, EngineParts};
@@ -29,6 +29,8 @@ const FURTHER: u32 = 100;
 const MOST_GUESSES: usize = 3;
 /// How many predictions a prompt has at most.
 const MOST_EXPECTED: usize = 3;
+/// As long as the longest period of a prediction, and an hour more for the clocks.
+const LATELY: Duration = Duration::hours(13);
 
 impl Engine {
     /// They are the owner's, and a worker is told what it needs. One that reads pages is better off without the rest.
@@ -92,7 +94,8 @@ impl Engine {
     async fn coming_at(&self, now: OffsetDateTime) -> Result<Vec<(Forecast, Date)>, Error> {
         let mut kept = self.parts.store.open_forecasts().await?;
         kept.retain(|forecast| forecast.state == ForecastState::Kept);
-        Ok(coming(kept, now, &self.parts.timezone, MOST_EXPECTED))
+        let wrote = if kept.is_empty() { Vec::new() } else { self.parts.store.owner_wrote_since(now - LATELY).await? };
+        Ok(coming(kept, &wrote, now, &self.parts.timezone, MOST_EXPECTED))
     }
 
     /// As [`Engine::expected_memories`], for a request that is made now.

@@ -10,6 +10,7 @@ pub mod material;
 pub mod prediction;
 pub mod recipes;
 pub mod schema;
+mod sentence;
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -25,7 +26,7 @@ use self::forecasts::Said;
 use self::recipes::Recipe;
 use crate::error::Error;
 use crate::evolution::odds::Random;
-use crate::evolution::rules::DREAM_AWAY;
+use crate::evolution::rules::{DREAM_AWAY, FORECAST_OPEN};
 use crate::llm::Pool;
 use crate::memory::asking::{Answer, Asker, Question, is_an_example};
 use crate::memory::valid;
@@ -344,10 +345,14 @@ impl Dreams {
         }
         if written.iter().any(|written| matches!(written, Written::Forecast(_))) {
             let mut known = self.parts.store.known_forms(now).await?;
+            let mut room = FORECAST_OPEN.saturating_sub(self.parts.store.undecided_forecasts().await?);
             written.retain(|written| {
                 let Written::Forecast(form) = written else { return true };
-                let is_new = !known.iter().any(|known| known.is_same(form));
-                known.push(form.clone());
+                let is_new = room > 0 && !known.iter().any(|known| known.is_near(form));
+                if is_new {
+                    room -= 1;
+                    known.push(form.clone());
+                }
                 is_new
             });
         }
@@ -369,8 +374,8 @@ fn fit(written: Written, prompt: &str, clean: impl Fn(&str) -> String) -> Option
             (!is_an_example(prompt, &text)).then_some(Written::Memory { text, from, outside })
         }
         Written::Forecast(form) => {
-            let text = valid::memory(&clean(&form.text)).ok()?;
-            (!is_an_example(prompt, &text)).then_some(Written::Forecast(Form { text, ..form }))
+            // A word of it can be a secret.
+            (clean(&form.text) == form.text).then_some(Written::Forecast(form))
         }
     }
 }

@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT id AS \"id!\", form AS \"form: Json<Form>\", state AS \"state: ForecastState\",\n                      created_at AS \"created_at: OffsetDateTime\", checked_until\n               FROM forecasts INDEXED BY forecasts_open WHERE state <> 'dropped' ORDER BY id",
+  "query": "SELECT id AS \"id!\", form AS \"form: Json<Form>\", state AS \"state: ForecastState\",\n                      created_at AS \"created_at: OffsetDateTime\", checked_until, certainty\n               FROM forecasts INDEXED BY forecasts_open WHERE state <> 'dropped' ORDER BY id",
   "describe": {
     "columns": [
       {
@@ -57,6 +57,17 @@
             "name": "checked_until"
           }
         }
+      },
+      {
+        "name": "certainty",
+        "ordinal": 5,
+        "type_info": "Float",
+        "origin": {
+          "Table": {
+            "table": "forecasts",
+            "name": "certainty"
+          }
+        }
       }
     ],
     "parameters": {
@@ -67,8 +78,9 @@
       false,
       false,
       false,
+      true,
       true
     ]
   },
-  "hash": "73b294e25efceb2a8bc8bdbdac4dfd7306ade8bf41562cb7aded1e71c8b344f0"
+  "hash": "c52553505b622eccaca011651799b0c3b5bf63b3efb244f598ce570baa570775"
 }

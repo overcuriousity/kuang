@@ -1,0 +1,76 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT m.created_at AS \"came_at: OffsetDateTime\", CASE WHEN ?3 THEN m.content END AS \"content: String\",\n                      m.thread_id AS thread, m.run_id AS run,\n                      (SELECT MIN(sent_at) FROM received WHERE message_id = m.id) AS \"sent_at: OffsetDateTime\",\n                      (SELECT p.ended_at FROM runs p INDEXED BY runs_told\n                       WHERE p.thread_id = m.thread_id AND (p.kind = 'notice' OR p.hops > 0) AND julianday(p.ended_at) <=\n                         julianday(COALESCE((SELECT MIN(sent_at) FROM received WHERE message_id = m.id), m.created_at))\n                       ORDER BY julianday(p.ended_at) DESC LIMIT 1) AS \"told_at: OffsetDateTime\"\n               FROM messages m INDEXED BY messages_said CROSS JOIN runs r ON r.id = m.run_id\n               CROSS JOIN threads t ON t.id = m.thread_id CROSS JOIN oc_users u ON u.id = t.user_id\n               WHERE m.role = 'user' AND NOT m.hidden AND julianday(m.created_at) >= julianday(?1)\n                 AND r.kind = 'chat' AND NOT r.for_case AND t.origin <> 'worker' AND u.username = ?2 COLLATE NOCASE",
+  "describe": {
+    "columns": [
+      {
+        "name": "came_at: OffsetDateTime",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "messages",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "name": "content: String",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "name": "thread",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "messages",
+            "name": "thread_id"
+          }
+        }
+      },
+      {
+        "name": "run",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "messages",
+            "name": "run_id"
+          }
+        }
+      },
+      {
+        "name": "sent_at: OffsetDateTime",
+        "ordinal": 4,
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "name": "told_at: OffsetDateTime",
+        "ordinal": 5,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "ended_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      false,
+      true,
+      false,
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "5845981ee981a0f5446a5dd41888ca30dacf44abb1499e70b262536f1db2d947"
+}

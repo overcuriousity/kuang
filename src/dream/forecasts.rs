@@ -5,7 +5,8 @@
 //! is from one time on the clock to the other, however long that is when the clocks change. One that they skip as a whole was
 //! never there.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use jiff::ToSpan;
 use jiff::civil::{Date, DateTime, Time, Weekday};
@@ -49,18 +50,42 @@ pub(super) fn name_of(weekday: Weekday) -> &'static str {
     WEEKDAYS.iter().find(|(_, of)| *of == weekday).map_or("", |(name, _)| name)
 }
 
+/// So long a check waits for a messenger that is away, counted from the end of the day.
+const LONGEST_AWAY: Duration = Duration::days(3);
+
 /// A message of the owner.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Said {
     /// By the clock of the owner.
     pub(crate) at: DateTime,
     pub(crate) about: Aim,
+    thread: i64,
+    run: i64,
+}
+
+/// The prompt of a run has named a prediction for this day.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Named {
+    pub thread: i64,
+    pub run: i64,
+    pub day: Date,
 }
 
 impl Said {
     pub fn new(at: DateTime, content: &str) -> Self {
         let words: String = own_words(content).chars().take(CHARS_READ).collect();
-        Self { at, about: Aim::of(&words) }
+        Self { at, about: Aim::of(&words), thread: 0, run: 0 }
+    }
+
+    /// By the clock of the owner.
+    pub fn at(&self) -> DateTime {
+        self.at
+    }
+
+    /// Where it was written.
+    #[must_use]
+    pub fn inside(self, thread: i64, run: i64) -> Self {
+        Self { thread, run, ..self }
     }
 }
 
@@ -70,14 +95,34 @@ type Period = (DateTime, DateTime);
 impl Form {
     /// From 0 to less than a day. None at all if it ends when it begins.
     pub(super) fn minutes(&self) -> i64 {
-        let of = |time: Time| i64::from(time.hour()) * 60 + i64::from(time.minute());
-        (of(self.to) - of(self.from)).rem_euclid(MINUTES_OF_DAY)
+        (minute_of(self.to) - minute_of(self.from)).rem_euclid(MINUTES_OF_DAY)
     }
 
-    /// Whether the other one expects the same, in whatever words it says so.
-    pub(crate) fn is_same(&self, other: &Self) -> bool {
-        let of = |form: &Self| (form.what, form.words.clone(), form.weekdays.clone(), form.from, form.to);
-        of(self) == of(other)
+    /// Whether both are about the owner writing, or about it with a word in common.
+    fn has_event_of(&self, other: &Self) -> bool {
+        let words = |form: &Self| Aim::of(&form.words.join(" "));
+        self.what == other.what && (self.what == Event::Message || words(self).has_word_of(&words(other)))
+    }
+
+    /// Whether the other one expects nearly the same: the same event, and on one of its weekdays at least half of the shorter
+    /// period.
+    pub(crate) fn is_near(&self, other: &Self) -> bool {
+        let days = |form: &Self| -> Vec<i64> {
+            let is_on = |name: &str| form.weekdays.iter().any(|of| of == name);
+            (0..).zip(names_of_weekdays()).filter(|(_, name)| is_on(name)).map(|(day, _)| day).collect()
+        };
+        let start = |form: &Self, day: i64| day * MINUTES_OF_DAY + minute_of(form.from);
+        let shorter = self.minutes().min(other.minutes());
+        let others = days(other);
+        let is_shared = |one: i64| {
+            // One can begin after midnight within the other one of the day before.
+            [one - 1, one, one + 1].into_iter().filter(|day| others.contains(&day.rem_euclid(7))).any(|day| {
+                let (one, of) = (start(self, one), start(other, day));
+                let common = (one + self.minutes()).min(of + other.minutes()) - one.max(of);
+                common * 2 >= shorter
+            })
+        };
+        self.has_event_of(other) && days(self).into_iter().any(is_shared)
     }
 
     pub(crate) fn applies_on(&self, day: Date) -> bool {
@@ -89,10 +134,18 @@ impl Form {
         Some((start, start.checked_add(self.minutes().minutes()).ok()?))
     }
 
-    /// When what it expects has happened, in the order of the messages.
-    pub(super) fn events(&self, said: &[Said]) -> Vec<DateTime> {
+    /// When what it expects has happened, in the order of the messages. Without a topic that comes up after the prompt of the
+    /// same thread has named it for that day, because it can come up for that reason.
+    pub(super) fn events(&self, said: &[Said], named: &[Named]) -> Vec<DateTime> {
         let words = Aim::of(&self.words.join(" "));
-        let is_event = |said: &&Said| self.what == Event::Message || said.about.has_word_of(&words);
+        let is_prompted = |said: &Said| {
+            named.iter().filter(|named| named.thread == said.thread && named.run < said.run).any(|named| {
+                let is_in_period = |(start, end): Period| start <= said.at && said.at < end;
+                said.at.date() == named.day || self.period_on(named.day).is_some_and(is_in_period)
+            })
+        };
+        let is_event =
+            |said: &&Said| self.what == Event::Message || said.about.has_word_of(&words) && !is_prompted(said);
         said.iter().filter(is_event).map(|said| said.at).collect()
     }
 
@@ -105,19 +158,34 @@ impl Form {
             .any(|day| self.period_on(day).is_some_and(|(start, end)| start <= at && at < end))
     }
 
-    /// The day of the period that is under way, or else of the next one that begins on this day or in the coming hours.
-    fn coming(&self, now: OffsetDateTime, timezone: &str) -> Option<(Date, OffsetDateTime)> {
+    /// The times of a day besides its period, in parts that are each as long as that, both without the hours in which the
+    /// owner hardly ever writes. In minutes since the beginning of the day, and up to the next period, which is after midnight.
+    fn other_times(&self, hours: &[bool; 24]) -> Vec<Vec<(i64, i64)>> {
+        let is_awake = |minute: &i64| usize::try_from(minute / 60 % 24).is_ok_and(|hour| hours[hour]);
+        let (start, length) = (minute_of(self.from), self.minutes());
+        let awake = (start..start + length).filter(is_awake).count();
+        let others: Vec<i64> = (start + length..start + MINUTES_OF_DAY).filter(is_awake).collect();
+        let as_long = if awake == 0 { usize::try_from(length).unwrap_or(1).max(1) } else { awake };
+        let together = |part: &[i64]| -> Vec<(i64, i64)> {
+            part.chunk_by(|one, next| one + 1 == *next).map(|of| (of[0], of[of.len() - 1] + 1)).collect()
+        };
+        others.chunks_exact(as_long).map(together).collect()
+    }
+
+    /// The period that is under way, or else the next one that begins on this day or in the coming hours.
+    fn coming(&self, now: OffsetDateTime, timezone: &str) -> Option<Coming> {
         let (local, _) = zoned(now, timezone);
         let (today, zone) = (local.date(), local.time_zone());
         let days = [today.yesterday().ok()?, today, today.tomorrow().ok()?];
         days.into_iter().filter(|day| self.applies_on(*day)).find_map(|day| {
             let (start, end) = moments(self.period_on(day)?, zone)?;
             let is_near = day <= today || start < now + Duration::hours(COMING_HOURS);
-            (start < end && now < end && is_near).then_some((day, start))
+            (start < end && now < end && is_near).then_some(Coming { day, start, end })
         })
     }
 
-    /// The first day after this one on which its period is over.
+    /// The first day after this one that it is about, if that is over, with its period. Before that the owner can still write
+    /// on it, and then it counts.
     fn next_day(&self, after: Date, now: OffsetDateTime, zone: &TimeZone) -> Option<Date> {
         let days = after
             .series(1.day())
@@ -125,8 +193,43 @@ impl Form {
             .take_while(|day| local_time(*day, self.from, zone).is_some_and(|at| at < now));
         let day = days.into_iter().find(|day| self.applies_on(*day))?;
         let (_, end) = moments(self.period_on(day)?, zone)?;
-        (end <= now).then_some(day)
+        (end.max(local_time(day.tomorrow().ok()?, Time::midnight(), zone)?) <= now).then_some(day)
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Coming {
+    /// On which the period begins.
+    day: Date,
+    start: OffsetDateTime,
+    end: OffsetDateTime,
+}
+
+fn minute_of(time: Time) -> i64 {
+    i64::from(time.hour()) * 60 + i64::from(time.minute())
+}
+
+/// Those in which the owner writes, from the hours and days in which they have. Without the rarest, as far as these hold one in
+/// ten of all together: after one sleepless night in two months the other nights would speak for whatever is about the daytime.
+fn waking_hours(written: &HashSet<(i8, Date)>) -> [bool; 24] {
+    let mut counts = [0; 24];
+    for (hour, _) in written {
+        counts[usize::try_from(*hour).unwrap_or_default()] += 1;
+    }
+    let up_to = |most: usize| counts.iter().filter(|count| **count <= most).sum::<usize>();
+    counts.map(|count| count > 0 && up_to(count) * 10 > written.len())
+}
+
+/// What the clocks skip between these days.
+fn skipped(from: Date, until: Date, zone: &TimeZone) -> Vec<Period> {
+    let Ok(start) = zone.to_zoned_datetime(from.to_datetime(Time::midnight())) else { return Vec::new() };
+    let mut before = start.offset();
+    let changes = zone.following(start.timestamp()).map(|change| {
+        let skipped = (before.to_datetime(change.timestamp()), change.offset().to_datetime(change.timestamp()));
+        before = change.offset();
+        skipped
+    });
+    changes.take_while(|(start, _)| start.date() <= until).filter(|(start, end)| start < end).collect()
 }
 
 fn moments((start, end): Period, zone: &TimeZone) -> Option<(OffsetDateTime, OffsetDateTime)> {
@@ -155,40 +258,50 @@ impl Side {
 /// before. Nothing if the day does not count: the owner has written nothing on it, or there is too little to compare with.
 ///
 /// The other times are of two kinds: the same hours on the weekdays that it is not about, and the other hours of those that it
-/// is about. It has to do better than both, so the one counts in which more happened. Otherwise "on Monday mornings" would do
-/// well for somebody who writes every morning, because nobody writes at night.
+/// is about, without the hours in which the owner hardly ever writes. It has to do better than both, so the one counts in which
+/// more happened. Otherwise "on Monday mornings" would do well for somebody who writes every morning, and "in the daytime" for
+/// everybody who sleeps at night.
 ///
 /// `said` is in order.
-pub fn checked(form: &Form, said: &[Said], day: Date, zone: &TimeZone) -> Option<Checked> {
-    let written: HashSet<Date> = said.iter().map(|said| said.at.date()).collect();
-    let events = form.events(said);
-    // Nothing for a period that the clocks have skipped.
-    let has_event = |period: Period| {
-        let (start, end) = moments(period, zone)?;
-        (start < end).then(|| {
-            let next = events.partition_point(|at| *at < period.0);
-            events.get(next).is_some_and(|at| *at < period.1)
-        })
-    };
+pub fn checked(form: &Form, said: &[Said], named: &[Named], day: Date, zone: &TimeZone) -> Option<Checked> {
+    let first = day.checked_sub(i64::from(FORECAST_DAYS).days()).ok()?;
+    let (mut written, mut in_hours) = (HashSet::new(), HashSet::new());
+    for at in said.iter().map(|said| said.at).filter(|at| (first..=day).contains(&at.date())) {
+        written.insert(at.date());
+        if at.date() < day {
+            in_hours.insert((at.hour(), at.date()));
+        }
+    }
     if !written.contains(&day) {
         return None;
     }
-    let hit = has_event(form.period_on(day)?)?;
+    // In minutes since the first midnight, because there are many periods to look at.
+    let place =
+        |at: DateTime| Some(i64::from(at.date().since(first).ok()?.get_days()) * MINUTES_OF_DAY + minute_of(at.time()));
+    let events: Vec<i64> = form.events(said, named).into_iter().filter_map(place).collect();
+    let gaps = skipped(first, day.tomorrow().ok()?, zone);
+    let gaps: Vec<(i64, i64)> = gaps.into_iter().filter_map(|(from, to)| Some((place(from)?, place(to)?))).collect();
+    // Nothing for a period that the clocks have skipped.
+    let has_event = |start: i64, end: i64| {
+        let is_there = start < end && !gaps.iter().any(|(from, to)| *from <= start && end <= *to);
+        is_there.then(|| events.get(events.partition_point(|at| *at < start)).is_some_and(|at| *at < end))
+    };
+    let (start, length) = (minute_of(form.from), form.minutes());
+    let hit_on = |midnight: i64| has_event(midnight + start, midnight + start + length);
+    let hit = hit_on(i64::from(FORECAST_DAYS) * MINUTES_OF_DAY)?;
     let (mut same_hours, mut same_days) = (Side::default(), Side::default());
-    let length = form.minutes().max(1);
-    for before in 1..=i64::from(FORECAST_DAYS) {
-        let other = day.checked_sub(before.days()).ok()?;
+    let other_times = form.other_times(&waking_hours(&in_hours));
+    for (midnight, other) in (0..).step_by(24 * 60).zip(first.series(1.day()).take_while(|other| *other < day)) {
         if !written.contains(&other) {
             continue;
         }
-        let (start, end) = form.period_on(other)?;
         if !form.applies_on(other) {
-            same_hours.add(has_event((start, end)));
+            same_hours.add(hit_on(midnight));
             continue;
         }
-        for place in 1..MINUTES_OF_DAY / length {
-            let later = (place * length).minutes();
-            same_days.add(has_event((start.checked_add(later).ok()?, end.checked_add(later).ok()?)));
+        for parts in &other_times {
+            let found = parts.iter().filter_map(|(from, to)| has_event(midnight + from, midnight + to));
+            same_days.add(found.reduce(|one, other| one || other));
         }
     }
     let sides = [same_hours, same_days].into_iter().filter(|side| side.all >= FORECAST_OTHERS);
@@ -213,7 +326,9 @@ pub(super) async fn said_since(
             let at = jiff::Timestamp::from_second(at.unix_timestamp()).unwrap_or_default();
             at.to_zoned_datetime(zone.clone()).datetime()
         };
-        let of = |Wrote { at, content }: Wrote| Said::new(local(at), &content.unwrap_or_default());
+        let of = |Wrote { at, content, thread, run }: Wrote| {
+            Said::new(local(at), &content.unwrap_or_default()).inside(thread, run)
+        };
         let mut said: Vec<Said> = wrote.into_iter().map(of).collect();
         said.sort_by_key(|said| said.at);
         said
@@ -223,13 +338,35 @@ pub(super) async fn said_since(
     Ok(read.map_err(|error| OcError::internal(format!("reading what was written has failed: {error}")))?)
 }
 
-/// Those of the kept ones that a prompt of this time has, each with the day on which its period begins, the next one first.
-pub(crate) fn coming(kept: Vec<Forecast>, now: OffsetDateTime, timezone: &str, most: usize) -> Vec<(Forecast, Date)> {
-    let near = kept.into_iter().filter_map(|of| of.form.coming(now, timezone).map(|(day, start)| (start, of, day)));
-    let mut near: Vec<_> = near.collect();
-    near.sort_by_key(|(start, of, _)| (*start, of.id));
-    near.into_iter().take(most).map(|(_, of, day)| (of, day)).collect()
+/// Those of the kept ones that a prompt of this time has, each with the day on which its period begins, the next one first. Of
+/// those that expect the same event at overlapping times only the most certain one is there, and the most certain ones if there
+/// are too many. `wrote` is when the owner has written of late: what has happened already is not to come.
+pub(crate) fn coming(
+    kept: Vec<Forecast>,
+    wrote: &[OffsetDateTime],
+    now: OffsetDateTime,
+    timezone: &str,
+    most: usize,
+) -> Vec<(Forecast, Date)> {
+    let near = kept.into_iter().filter_map(|of| Some((of.certainty?, of.form.coming(now, timezone)?, of)));
+    let has_happened = |Coming { start, .. }: &Coming| wrote.iter().any(|at| start <= at && *at <= now);
+    let mut near: Vec<_> = near.filter(|(_, at, of)| of.form.what != Event::Message || !has_happened(at)).collect();
+    near.sort_by(|(one, _, a), (other, _, b)| other.total_cmp(one).then(a.id.cmp(&b.id)));
+    let mut chosen: Vec<(Coming, Forecast)> = Vec::new();
+    for (_, at, of) in near {
+        let overlaps = |(other, form): &(Coming, Forecast)| {
+            at.start < other.end && other.start < at.end && of.form.has_event_of(&form.form)
+        };
+        if chosen.len() < most && !chosen.iter().any(overlaps) {
+            chosen.push((at, of));
+        }
+    }
+    chosen.sort_by_key(|(at, of)| (at.start, of.id));
+    chosen.into_iter().map(|(at, of)| (of, at.day)).collect()
 }
+
+/// Whether a messenger is away or has only just come back, so that messages can be missing.
+pub type IsBehind = Arc<dyn Fn(OffsetDateTime) -> bool + Send + Sync>;
 
 pub struct ForecastParts {
     pub store: Store,
@@ -238,6 +375,7 @@ pub struct ForecastParts {
     pub timezone: String,
     /// How long after its start it begins.
     pub after_start: Duration,
+    pub is_behind: IsBehind,
 }
 
 /// Checks each prediction once for each day that it is about, in the order of the days, also for those while the server was off.
@@ -262,21 +400,31 @@ impl Job for Forecasts {
         if now < self.starts {
             return Ok(Did::NotBefore(self.starts));
         }
-        let ForecastParts { store, owner, timezone, .. } = &self.parts;
-        let zone = zoned(now, timezone).0.time_zone().clone();
+        let ForecastParts { store, owner, timezone, is_behind, .. } = &self.parts;
+        let (local, _) = zoned(now, timezone);
+        let zone = local.time_zone().clone();
+        store.check_by_clock_of(timezone, local.date()).await?;
+        // A messenger that is broken for good must not hold up all days.
+        let until = if is_behind(now) { now - LONGEST_AWAY } else { now };
         let mut due = Vec::new();
         for forecast in store.open_forecasts().await? {
             // On the day on which it was made, its period can have been over already.
             let after = forecast.checked_until.unwrap_or_else(|| zoned(forecast.created_at, timezone).0.date());
-            due.extend(forecast.form.next_day(after, now, &zone).map(|day| (day, forecast)));
+            due.extend(forecast.form.next_day(after, until, &zone).map(|day| (day, forecast)));
         }
         let Some(day) = due.iter().map(|(day, _)| *day).min() else { return Ok(Did::Nothing) };
         due.retain(|(of, _)| *of == day);
         let since = day.checked_sub(i64::from(FORECAST_DAYS).days()).map_err(|_| Error::Impossible)?;
         let has_topics = due.iter().any(|(_, forecast)| forecast.form.what == Event::Topic);
         let said = said_since(store, owner, since, &zone, has_topics).await?;
+        let mut named = HashMap::new();
+        for (_, forecast) in due.iter().filter(|(_, forecast)| forecast.form.what == Event::Topic) {
+            named.insert(forecast.id, store.named_since(forecast.id, since).await?);
+        }
         let check = move || -> Vec<(i64, Option<Checked>)> {
-            due.iter().map(|(_, forecast)| (forecast.id, checked(&forecast.form, &said, day, &zone))).collect()
+            let named = |forecast: i64| named.get(&forecast).map_or(&[][..], Vec::as_slice);
+            let of = |forecast: &Forecast| checked(&forecast.form, &said, named(forecast.id), day, &zone);
+            due.iter().map(|(_, forecast)| (forecast.id, of(forecast))).collect()
         };
         let checks = tokio::task::spawn_blocking(check).await;
         let checks = checks.map_err(|error| OcError::internal(format!("checking predictions has failed: {error}")))?;

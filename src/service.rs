@@ -6,7 +6,7 @@ pub mod loops;
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use oc_kit::OcError;
 use oc_kit::identity::users::User;
@@ -805,7 +805,12 @@ impl Service {
         }
         let open_threads = recover(store, engine.tools()).await?;
         self.librarian.get_or_init(|| {
-            let jobs = librarian::jobs(&self.parts);
+            let channels = self.channels.clone();
+            let is_behind = move |now| {
+                let channels = channels.lock().unwrap_or_else(PoisonError::into_inner);
+                channels.iter().any(|channel| channel.state().is_behind(now))
+            };
+            let jobs = librarian::jobs(&self.parts, Arc::new(is_behind));
             Librarian::start(LibrarianParts { store: store.clone(), jobs })
         });
         let (store, engine, runner) = (store.clone(), engine.clone(), runner.clone());

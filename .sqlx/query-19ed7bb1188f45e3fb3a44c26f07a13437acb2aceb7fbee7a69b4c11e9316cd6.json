@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE forecasts SET timezone = ?1, certainty = CASE WHEN timezone IS NULL THEN certainty END,\n                                  counts_after = CASE WHEN timezone IS NULL THEN counts_after ELSE ?2 END,\n                                  checked_until = CASE WHEN timezone IS NULL THEN checked_until ELSE ?2 END\n             WHERE state <> 'dropped' AND timezone IS NOT ?1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "19ed7bb1188f45e3fb3a44c26f07a13437acb2aceb7fbee7a69b4c11e9316cd6"
+}

@@ -110,6 +110,11 @@ impl Bench {
         tx.commit().await.unwrap();
     }
 
+    /// One message on each of these days, at all hours from 10 to 22 in turn. So that there are times to compare with.
+    async fn awake(&self, all: impl Iterator<Item = Date>) {
+        self.wrote((10..22).cycle().zip(all).map(|(hour, day)| (day.at(hour, 45, 0, 0), "What is new?"))).await;
+    }
+
     /// As a dream does.
     async fn expect(&self, form: Form, now: OffsetDateTime) -> i64 {
         let of = DreamOf { night: &now.date().to_string(), recipe: 7, material: &[], outside: false };
@@ -120,7 +125,16 @@ impl Bench {
 
     fn job(&self, now: OffsetDateTime) -> Forecasts {
         let (store, timezone) = (self.t.store.clone(), self.timezone.to_owned());
-        Forecasts::new(ForecastParts { store, owner: "alice".into(), timezone, after_start: Duration::ZERO }, now)
+        Forecasts::new(
+            ForecastParts {
+                store,
+                owner: "alice".into(),
+                timezone,
+                after_start: Duration::ZERO,
+                is_behind: Arc::new(|_| false),
+            },
+            now,
+        )
     }
 
     async fn checks(&self, now: OffsetDateTime) {
@@ -152,6 +166,11 @@ impl Bench {
     }
 }
 
+/// Every hour of a day, so that no hour is one in which the owner never writes.
+fn all_hours(day: Date) -> impl Iterator<Item = DateTime> {
+    (0..24).map(move |hour| day.at(hour, 0, 0, 0))
+}
+
 /// Review focus 2.
 #[tokio::test]
 async fn who_writes_every_morning_does_not_write_on_mondays_above_all() {
@@ -162,6 +181,7 @@ async fn who_writes_every_morning_does_not_write_on_mondays_above_all() {
         let mornings = days(start, 140).filter(|day| everywhere || day.weekday() == Weekday::Monday);
         b.wrote(mornings.map(|day| (day.at(8, 30, 0, 0), "Good morning."))).await;
         b.wrote(days(start, 140).map(|day| (day.at(15, 0, 0, 0), "And now?"))).await;
+        b.awake(days(start, 140)).await;
         let mondays = b.expect(form(&["mon"], hour(8), hour(10)), utc(made.at(2, 0, 0, 0))).await;
         let daily = b.expect(form(&ALL, hour(8), hour(10)), utc(made.at(2, 0, 0, 0))).await;
         b.checks(utc(made.checked_add(70.days()).unwrap().at(0, 0, 0, 0))).await;
@@ -178,17 +198,18 @@ async fn days_without_a_message_count_on_neither_side() {
     let (start, made) = (date(2026, 6, 1), date(2026, 8, 1));
     let holiday = |day: &Date| (date(2026, 8, 20)..date(2026, 9, 3)).contains(day);
     let b = bench().await;
-    let there = days(start, 130).filter(|day| !holiday(day));
-    b.wrote(there.flat_map(|day| [(day.at(8, 30, 0, 0), "Good morning."), (day.at(15, 0, 0, 0), "And now?")])).await;
+    let there = || days(start, 130).filter(|day| !holiday(day));
+    b.awake(there()).await;
+    b.wrote(there().flat_map(|day| [(day.at(8, 30, 0, 0), "Good morning."), (day.at(15, 0, 0, 0), "And now?")])).await;
     let daily = b.expect(form(&ALL, hour(8), hour(10)), utc(made.at(2, 0, 0, 0))).await;
     b.checks(utc(date(2026, 8, 20).at(0, 0, 0, 0))).await;
     assert_eq!((b.state(daily).await.as_str(), b.days_of(daily).await.len()), ("kept", 18));
-    b.checks(utc(date(2026, 9, 3).at(12, 0, 0, 0))).await;
+    b.checks(utc(date(2026, 9, 4).at(0, 0, 0, 0))).await;
     assert_eq!((b.state(daily).await.as_str(), b.days_of(daily).await.len()), ("kept", 19));
-    // Eleven other times of two hours on each day that counts.
-    let others =
-        b.numbers("SELECT others FROM forecast_days WHERE day IN ('2026-08-19', '2026-09-03') ORDER BY day").await;
-    assert_eq!(others, [60 * 11, 46 * 11]);
+    // The same number of other times on each day that counts, and 14 days less.
+    let sql = "SELECT others FROM forecast_days WHERE day IN ('2026-08-19', '2026-09-03') ORDER BY day";
+    let others = b.numbers(sql).await;
+    assert!(others[0] % 60 == 0 && others[1] % 46 == 0 && others[1] % 60 != 0, "{others:?}");
 }
 
 #[tokio::test]
@@ -197,7 +218,7 @@ async fn only_what_the_owner_writes_counts() {
     let guest = add_user(&b.t.pool, "guests").await;
     let (at, day) = (datetime!(2026-08-03 09:00 UTC), date(2026, 8, 3));
     // So that there is something to compare with, and the day counts.
-    b.wrote(days(date(2026, 7, 1), 34).map(|day| (day.at(20, 0, 0, 0), "Evening."))).await;
+    b.awake(days(date(2026, 7, 1), 41)).await;
     for (id, user, origin, kind, case, role, hidden) in [
         (11, guest, "matrix", "chat", false, "user", false),
         (12, 1, "worker", "worker", false, "user", false),
@@ -216,7 +237,7 @@ async fn only_what_the_owner_writes_counts() {
         sqlx::query(sql).bind(id).bind(role).bind(hidden).bind(at).execute(&b.t.pool).await.unwrap();
     }
     let forecast = b.expect(form(&["mon"], hour(8), hour(10)), datetime!(2026-08-01 02:00 UTC)).await;
-    b.checks(datetime!(2026-08-03 23:00 UTC)).await;
+    b.checks(datetime!(2026-08-04 00:00 UTC)).await;
     assert_eq!(b.days_of(forecast).await, [(day.to_string(), false)]);
 
     // What was sent in time came only once the server was there again.
@@ -229,7 +250,7 @@ async fn only_what_the_owner_writes_counts() {
            VALUES ('matrix', 'e', 1, 'a', '{}', 'done', 2000, '2026-08-10T09:00:00Z', '2026-08-10T21:00:00Z')",
     )
     .await;
-    b.checks(datetime!(2026-08-10 23:00 UTC)).await;
+    b.checks(datetime!(2026-08-11 00:00 UTC)).await;
     assert_eq!(b.days_of(forecast).await[1], ("2026-08-10".to_owned(), true));
 }
 
@@ -242,7 +263,8 @@ fn said(at: impl IntoIterator<Item = DateTime>) -> Vec<Said> {
 #[test]
 fn a_period_over_midnight_belongs_to_the_day_on_which_it_begins() {
     let friday = date(2026, 8, 7);
-    let evenings = || days(date(2026, 7, 1), 38).map(|day| day.at(18, 0, 0, 0));
+    let (first, late_at) = (date(2026, 7, 1), 18);
+    let evenings = || days(first, 38).map(|day| day.at(late_at, 0, 0, 0)).chain(all_hours(first));
     let late = form(&["fri"], hour(22), hour(1));
     for (at, hit) in [
         (friday.at(0, 30, 0, 0), false),
@@ -252,13 +274,13 @@ fn a_period_over_midnight_belongs_to_the_day_on_which_it_begins() {
         (date(2026, 8, 8).at(1, 0, 0, 0), false),
         (date(2026, 8, 8).at(23, 0, 0, 0), false),
     ] {
-        let found = checked(&late, &said(evenings().chain([at])), friday, &TimeZone::UTC).unwrap();
+        let found = checked(&late, &said(evenings().chain([at])), &[], friday, &TimeZone::UTC).unwrap();
         // The harder side: of the 7 other times of three hours on 5 Fridays, those with the evening in them.
         assert_eq!(found, check(hit, 5, 35), "{at}");
     }
     // Nothing was written on the day itself.
     let others = evenings().filter(|at| at.date() != friday).chain([date(2026, 8, 8).at(0, 30, 0, 0)]);
-    assert_eq!(checked(&late, &said(others), friday, &TimeZone::UTC), None);
+    assert_eq!(checked(&late, &said(others), &[], friday, &TimeZone::UTC), None);
 }
 
 #[tokio::test]
@@ -278,20 +300,21 @@ fn a_period_goes_by_the_clock_when_that_changes() {
     let spring = date(2027, 3, 28);
     let writes = |until: Date, at: Time| {
         let days = days(until.checked_sub(50.days()).unwrap(), 51);
-        said(days.flat_map(move |day| [day.to_datetime(at), day.at(18, 0, 0, 0)]))
+        let first = until.checked_sub(50.days()).unwrap();
+        said(days.flat_map(move |day| [day.to_datetime(at), day.at(18, 0, 0, 0)]).chain(all_hours(first)))
     };
     let skipped = form(&["sun"], hour(2), hour(3));
-    assert_eq!(checked(&skipped, &writes(spring, hour(1)), spring, &berlin()), None, "there was no such hour");
+    assert_eq!(checked(&skipped, &writes(spring, hour(1)), &[], spring, &berlin()), None, "there was no such hour");
     let next = date(2027, 4, 4);
-    let found = checked(&skipped, &writes(next, hour(2)), next, &berlin()).unwrap();
+    let found = checked(&skipped, &writes(next, hour(2)), &[], next, &berlin()).unwrap();
     // The day of the change has one such hour less to compare with: 7 Sundays before, with 23 other hours each.
     assert_eq!((found.hit, found.others), (true, 43), "the same hour on the other weekdays is harder");
     let shorter = form(&["sun"], hour(1), hour(3));
-    assert!(checked(&shorter, &writes(spring, hour(1)), spring, &berlin()).unwrap().hit);
+    assert!(checked(&shorter, &writes(spring, hour(1)), &[], spring, &berlin()).unwrap().hit);
     // And a whole side has one less if it lies on other days.
     let weekdays = form(&["mon"], hour(2), hour(3));
     let monday = date(2027, 3, 29);
-    assert_eq!(checked(&weekdays, &writes(monday, hour(2)), monday, &berlin()).unwrap().others, 42);
+    assert_eq!(checked(&weekdays, &writes(monday, hour(2)), &[], monday, &berlin()).unwrap().others, 42);
 }
 
 #[tokio::test]
@@ -299,12 +322,13 @@ async fn an_hour_that_comes_twice_counts_both_times() {
     let mut b = bench().await;
     b.timezone = BERLIN;
     b.wrote(days(date(2026, 9, 1), 55).map(|day| (day.at(16, 0, 0, 0), "Hello."))).await;
+    b.wrote(all_hours(date(2026, 9, 1)).map(|at| (at, "Hello."))).await;
     // 02:30 for the second time.
     b.wrote([(date(2026, 10, 25).at(1, 30, 0, 0), "Still up.")]).await;
     let forecast = b.expect(form(&["sun"], hour(2), hour(3)), datetime!(2026-10-24 02:00 UTC)).await;
-    b.checks(datetime!(2026-10-25 01:59 UTC)).await;
-    assert!(b.days_of(forecast).await.is_empty(), "it is not over before the second 03:00");
-    b.checks(datetime!(2026-10-25 02:00 UTC)).await;
+    b.checks(datetime!(2026-10-25 22:59 UTC)).await;
+    assert!(b.days_of(forecast).await.is_empty(), "the day has 25 hours");
+    b.checks(datetime!(2026-10-25 23:00 UTC)).await;
     assert_eq!(b.days_of(forecast).await, [("2026-10-25".to_owned(), true)]);
 }
 
@@ -314,10 +338,13 @@ async fn nine_checks_decide_nothing_and_ten_do() {
         let b = bench().await;
         let all = days(date(2026, 6, 1), 90);
         b.wrote(all.flat_map(|day| [(day.at(at, 0, 0, 0), "Hello."), (day.at(20, 0, 0, 0), "Bye.")])).await;
+        b.awake(days(date(2026, 6, 1), 90)).await;
         let forecast = b.expect(form(&ALL, hour(8), hour(10)), datetime!(2026-08-01 02:00 UTC)).await;
-        b.checks(datetime!(2026-08-10 23:00 UTC)).await;
+        b.checks(datetime!(2026-08-10 23:59 UTC)).await;
+        assert_eq!((b.days_of(forecast).await.len(), b.state(forecast).await.as_str()), (8, "checking"));
+        b.checks(datetime!(2026-08-11 00:00 UTC)).await;
         assert_eq!((b.days_of(forecast).await.len(), b.state(forecast).await.as_str()), (9, "checking"));
-        b.checks(datetime!(2026-08-11 23:00 UTC)).await;
+        b.checks(datetime!(2026-08-12 00:00 UTC)).await;
         assert_eq!((b.days_of(forecast).await.len(), b.state(forecast).await.as_str()), (10, state));
         let what = if state == "kept" { What::Approved } else { What::Rejected };
         let (change, found, by) = b.last_change().await;
@@ -326,9 +353,9 @@ async fn nine_checks_decide_nothing_and_ten_do() {
         let undone = b.t.store.undo(change, datetime!(2026-08-12 01:00 UTC)).await.unwrap();
         assert!(matches!(undone, Undone::Done(_)));
         assert_eq!(b.state(forecast).await, "checking");
-        b.checks(datetime!(2026-08-21 23:00 UTC)).await;
+        b.checks(datetime!(2026-08-22 00:00 UTC)).await;
         assert_eq!(b.state(forecast).await, "checking");
-        b.checks(datetime!(2026-08-22 23:00 UTC)).await;
+        b.checks(datetime!(2026-08-23 00:00 UTC)).await;
         assert_eq!(b.state(forecast).await, state);
     }
 }
@@ -337,12 +364,13 @@ async fn nine_checks_decide_nothing_and_ten_do() {
 async fn each_day_is_checked_once_and_in_order_also_after_the_server_was_off() {
     let mut b = bench().await;
     b.wrote(days(date(2026, 6, 1), 90).map(|day| (day.at(9, 0, 0, 0), "Hello."))).await;
+    b.awake(days(date(2026, 6, 1), 90)).await;
     let daily = b.expect(form(&ALL, hour(8), hour(10)), datetime!(2026-08-01 02:00 UTC)).await;
     let weekends = b.expect(form(&["sat", "sun"], hour(8), hour(10)), datetime!(2026-08-01 02:00 UTC)).await;
     // It was off from the first day on. The job can be dropped after each step.
-    let now = datetime!(2026-08-09 09:59 UTC);
+    let now = datetime!(2026-08-08 23:59 UTC);
     let mut before = 0;
-    for day in 2..=8 {
+    for day in 2..=7 {
         assert_eq!(b.job(now).next(now).await.unwrap(), Did::Something);
         let found = b.days_of(daily).await;
         assert_eq!((found.len(), found.last().unwrap().0.as_str()), (before + 1, format!("2026-08-0{day}").as_str()));
@@ -351,12 +379,15 @@ async fn each_day_is_checked_once_and_in_order_also_after_the_server_was_off() {
     }
     assert_ne!(b.job(now).next(now).await.unwrap(), Did::Something);
     let found: Vec<String> = b.days_of(weekends).await.into_iter().map(|(day, _)| day).collect();
-    assert_eq!(found, ["2026-08-02", "2026-08-08"]);
+    assert_eq!(found, ["2026-08-02"]);
 
     // The messengers are given time to bring what came meanwhile.
     let (store, timezone) = (b.t.store.clone(), "UTC".to_owned());
     let (now, after_start) = (now + Duration::DAY, Duration::minutes(5));
-    let job = Forecasts::new(ForecastParts { store, owner: "alice".into(), timezone, after_start }, now);
+    let job = Forecasts::new(
+        ForecastParts { store, owner: "alice".into(), timezone, after_start, is_behind: Arc::new(|_| false) },
+        now,
+    );
     assert_eq!(job.next(now).await.unwrap(), Did::NotBefore(now + after_start));
     assert_eq!(job.next(now + after_start).await.unwrap(), Did::Something);
 }
@@ -367,7 +398,7 @@ async fn one_that_is_no_longer_true_is_dropped() {
     let changes = date(2026, 9, 20);
     b.wrote(days(date(2026, 6, 1), 200).map(|day| (day.at(if day < changes { 9 } else { 11 }, 0, 0, 0), "Hello.")))
         .await;
-    b.wrote(days(date(2026, 6, 1), 200).map(|day| (day.at(20, 0, 0, 0), "Bye."))).await;
+    b.awake(days(date(2026, 6, 1), 200)).await;
     let forecast = b.expect(form(&ALL, hour(8), hour(10)), datetime!(2026-08-01 02:00 UTC)).await;
     b.checks(utc(changes.at(0, 0, 0, 0))).await;
     assert_eq!(b.state(forecast).await, "kept");
@@ -392,77 +423,161 @@ fn it_is_looked_at_after_twice_as_many_checks_each_time_and_a_kept_one_after_eac
     assert_eq!(looks(true).len(), 9);
 }
 
-/// What becomes of predictions with this share of hits in the course of a year, and when.
-struct Year {
-    /// After how many days each was kept, if it was.
-    kept: Vec<Option<u32>>,
-    /// How many of those were dropped later.
-    lost: usize,
+/// A day on which an owner writes more or less than on others, and the hours in which they are awake.
+const AWAKE: std::ops::Range<i8> = 8..22;
+const YEAR: i64 = 365;
+
+/// What an owner writes in the 60 days before a prediction and in the year after it. In each waking hour there is something with
+/// this chance, which is another one on each day, in the other hours with the second one, and in the first hour of the habit
+/// with that of the habit.
+fn year_of(seed: &str, each_hour: f64, at_night: f64, habit: Option<(&Form, f64)>) -> Vec<Said> {
+    let mut random = Random::seeded(seed);
+    let mut written = Vec::new();
+    for day in days(date(2026, 1, 1), i64::from(FORECAST_DAYS) + YEAR + 1) {
+        let busy = 0.4 + 1.2 * random.share();
+        for hour in 0..24 {
+            let each_hour = if AWAKE.contains(&hour) { each_hour } else { at_night };
+            let is_habit = |(form, _): &(&Form, f64)| {
+                hour == form.from.hour()
+                    && form.weekdays.iter().any(|name| *name == ALL[day.weekday().to_monday_zero_offset() as usize])
+            };
+            let chance = habit.filter(is_habit).map_or(each_hour * busy, |(_, chance)| chance);
+            if random.share() < chance {
+                written.push(Said::new(day.at(hour, (random.share() * 60.0) as i8, 0, 0), ""));
+            }
+        }
+    }
+    written
 }
 
-impl Year {
-    fn share_kept(&self) -> f64 {
-        self.kept.iter().flatten().count() as f64 / self.kept.len() as f64
-    }
-
-    /// After how many days half of those that were kept were.
-    fn median(&self) -> u32 {
-        let mut days: Vec<u32> = self.kept.iter().copied().flatten().collect();
-        days.sort_unstable();
-        days[days.len() / 2]
-    }
-}
-
-/// `hits` of 100 periods come true, and something happens in `base` of 100 others, of which each day has so many. It is about
-/// every day, or about one in the week.
-fn year(hits: u32, base: u32, others: u32, every: u32) -> Year {
-    const PREDICTIONS: u32 = 1_500;
-    let mut random = Random::seeded(&format!("{hits} {base} {others} {every}"));
-    let mut happens = |share: u32| random.share() * 100.0 < f64::from(share);
-    let mut year = Year { kept: Vec::new(), lost: 0 };
-    for _ in 0..PREDICTIONS {
-        let counts: Vec<u32> =
-            (0..FORECAST_DAYS + 365).map(|_| (0..others).filter(|_| happens(base)).count() as u32).collect();
-        let mut before: u32 = counts[..FORECAST_DAYS as usize].iter().sum();
-        let (mut checks, mut kept, mut is_lost) = (Vec::new(), None, false);
-        for day in 0..365 {
-            if day % every == 0 && !is_lost {
-                checks.push(check(happens(hits), before, FORECAST_DAYS * others));
+/// After how many days it was kept and dropped, by the code and the rules that the job goes by.
+fn fate(form: &Form, said: &[Said], until_kept: bool) -> (Option<i64>, Option<i64>) {
+    let made = date(2026, 1, 1).checked_add(i64::from(FORECAST_DAYS).days()).unwrap();
+    let (mut checks, mut kept) = (Vec::new(), None);
+    for (after, day) in (1..).zip(days(made.tomorrow().unwrap(), YEAR - 1)) {
+        if form.weekdays.iter().any(|name| *name == ALL[day.weekday().to_monday_zero_offset() as usize]) {
+            // Only what the job would read, or this takes minutes.
+            let place = |day: Date| said.partition_point(|said| said.at().date() < day);
+            let (first, last) = (day.checked_sub(60.days()).unwrap(), day.checked_add(2.days()).unwrap());
+            if let Some(check) = checked(form, &said[place(first)..place(last)], &[], day, &TimeZone::UTC) {
+                checks.push(check);
                 if let Some(outlook) = outlook(&checks, kept.is_some()) {
-                    is_lost = outlook.is_dropped;
-                    kept = kept.or(outlook.is_kept.then_some(day));
+                    if outlook.is_dropped {
+                        return (kept, Some(after));
+                    }
+                    kept = kept.or(outlook.is_kept.then_some(after));
                 }
             }
-            before = before + counts[(day + FORECAST_DAYS) as usize] - counts[day as usize];
-        }
-        year.lost += usize::from(is_lost && kept.is_some());
-        year.kept.push(kept);
-    }
-    year
-}
-
-/// It is looked at again and again, so the 95% of one look do not say how often chance alone gets there.
-#[test]
-fn few_without_any_worth_are_ever_kept_and_a_true_one_soon_is() {
-    for every in [1, 7] {
-        for others in [1, 11] {
-            for share in [5, 10, 30, 50, 70, 90] {
-                let kept = year(share, share, others, every).share_kept();
-                println!("worth nothing, {share}%, every {every} days, {others} others: {:.1}% kept", kept * 100.0);
-                assert!(kept <= 0.11, "{share}, {others}, {every}: {kept}");
+            if kept.is_none() && after >= 180 {
+                return (None, Some(after));
             }
         }
-        for (hits, base, least, most_lost) in [(90, 20, 0.99, 0.01), (80, 30, 0.97, 0.02), (70, 40, 0.8, 0.2)] {
-            let year = year(hits, base, 11, every);
-            let (kept, lost) = (year.share_kept(), year.lost as f64 / year.kept.len() as f64);
-            println!(
-                "{hits}% beside {base}%, every {every} days: {:.1}% kept, half of these after {} days, {:.1}% lost later",
-                kept * 100.0,
-                year.median(),
-                lost * 100.0
-            );
-            assert!(kept >= least && lost <= most_lost, "{hits}, {base}, {every}: {kept}, {lost}");
-            assert!(year.median() <= 9 * every, "{}", year.median());
+        if until_kept && kept.is_some() {
+            break;
+        }
+    }
+    (kept, None)
+}
+
+/// On one weekday, from Monday to Friday and on all days.
+const WEEKDAYS: [(&str, &[&str]); 3] =
+    [("weekly", &["tue"]), ("workdays", &["mon", "tue", "wed", "thu", "fri"]), ("daily", &ALL)];
+
+/// For each of these predictions what becomes of it, on all processors.
+fn fates(count: usize, of: impl Fn(usize) -> Option<i64> + Sync) -> Vec<Option<i64>> {
+    let threads = std::thread::available_parallelism().map_or(4, usize::from);
+    let of = &of;
+    std::thread::scope(|scope| {
+        let all: Vec<_> = (0..threads)
+            .map(|first| scope.spawn(move || (first..count).step_by(threads).map(of).collect::<Vec<_>>()))
+            .collect();
+        all.into_iter().flat_map(|one| one.join().unwrap()).collect()
+    })
+}
+
+/// It is looked at again and again, so the 95% of one look do not say how often chance alone gets there. And hours of a day are
+/// not independent of each other, which a formula would not know.
+#[test]
+fn few_without_any_worth_are_ever_kept_and_a_true_one_soon_is() {
+    const COUNT: usize = 700;
+    for (name, weekdays) in WEEKDAYS {
+        let mut worthless = Vec::new();
+        for (each_hour, at_night) in [(0.06, 0.0), (0.15, 0.0), (0.1, 0.01), (0.15, 0.01), (0.35, 0.01), (0.6, 0.01)] {
+            let found = fates(COUNT, |one| {
+                let (from, length) = (8 + (one % 11) as i8, 1 + (one % 3) as i8);
+                let form = form(weekdays, hour(from), hour(from + length));
+                let seed = format!("{name} {each_hour} {at_night} {one}");
+                fate(&form, &year_of(&seed, each_hour, at_night, None), true).0
+            });
+            let kept = found.iter().flatten().count() as f64 / found.len() as f64;
+            println!("worth nothing, {name}, {each_hour} an hour, {at_night} at night: {:.1}% kept", kept * 100.0);
+            worthless.push(kept);
+        }
+        let soon = if name == "weekly" { 15 * 7 } else { 4 * 7 };
+        let mut strong = Vec::new();
+        for each_hour in [0.06, 0.15] {
+            let found = fates(COUNT / 2, |one| {
+                let from = 8 + (one % 12) as i8;
+                let form = form(weekdays, hour(from), hour(from + 1));
+                fate(
+                    &form,
+                    &year_of(&format!("habit {name} {each_hour} {one}"), each_hour, 0.01, Some((&form, 0.85))),
+                    true,
+                )
+                .0
+            });
+            let kept = found.iter().flatten().filter(|after| **after <= soon).count() as f64 / found.len() as f64;
+            println!("true in 85%, {name}, beside {each_hour} an hour: {:.1}% kept within {soon} days", kept * 100.0);
+            strong.push(kept);
+        }
+        assert!(worthless.iter().all(|kept| *kept <= 0.1), "{name}: {worthless:?}");
+        assert!(strong.iter().all(|kept| *kept >= 0.8), "{name}: {strong:?}");
+    }
+}
+
+/// The job, asked each hour while messages come, decides as the simulation does.
+#[tokio::test]
+async fn in_a_year_the_job_decides_as_the_simulation() {
+    let made = date(2026, 1, 1).checked_add(i64::from(FORECAST_DAYS).days()).unwrap();
+    let habit = form(&["tue", "thu"], hour(9), hour(10));
+    let said = year_of("the job", 0.15, 0.01, Some((&habit, 0.8)));
+    let forms: Vec<Form> = [
+        habit,
+        form(&["mon", "tue", "wed", "thu", "fri"], hour(8), hour(10)),
+        form(&ALL, hour(12), hour(15)),
+        form(&["tue"], hour(9), hour(12)),
+        form(&["wed"], hour(18), hour(20)),
+        form(&ALL, hour(10), hour(20)),
+    ]
+    .into();
+    let b = bench().await;
+    for form in &forms {
+        b.expect(form.clone(), utc(made.at(2, 0, 0, 0))).await;
+    }
+    let mut left = said.iter().map(Said::at).peekable();
+    let end = made.checked_add(YEAR.days()).unwrap().at(0, 0, 0, 0);
+    let mut now = made.at(3, 0, 0, 0);
+    while now <= end {
+        let mut come = Vec::new();
+        while let Some(at) = left.next_if(|at| *at < now) {
+            come.push((at, "Hello."));
+        }
+        if !come.is_empty() {
+            b.wrote(come).await;
+        }
+        b.checks(utc(now)).await;
+        now = now.checked_add(1.hour()).unwrap();
+    }
+    let sql = "SELECT (SELECT COUNT(*) FROM changed x JOIN changes c ON c.id = x.change_id
+                       WHERE x.kind = 'forecast' AND x.item = f.id AND c.what = 'approved'), state = 'dropped',
+                      COALESCE(checked_until, '') FROM forecasts f ORDER BY id";
+    let found: Vec<(bool, bool, String)> = sqlx::query_as(sql).fetch_all(&b.t.pool).await.unwrap();
+    assert!(found.iter().any(|(kept, ..)| *kept) && found.iter().any(|(_, dropped, _)| *dropped), "{found:?}");
+    for (form, (kept, dropped, until)) in forms.iter().zip(found) {
+        let (kept_after, dropped_after) = fate(form, &said, false);
+        assert_eq!((kept, dropped), (kept_after.is_some(), dropped_after.is_some()), "{}", form.text);
+        if let Some(after) = dropped_after {
+            assert_eq!(until, made.checked_add(after.days()).unwrap().to_string(), "{}", form.text);
         }
     }
 }
@@ -474,7 +589,12 @@ fn recipe(days_back: u32) -> Recipe {
 
 impl Bench {
     fn phase(&self) -> Prediction {
-        Prediction { store: self.t.store.clone(), owner: "alice".into(), timezone: self.timezone.to_owned() }
+        Prediction {
+            store: self.t.store.clone(),
+            owner: "alice".into(),
+            timezone: self.timezone.to_owned(),
+            language: "en".into(),
+        }
     }
 
     async fn material(&self, days_back: u32, night: Date) -> Result<Material, String> {
@@ -513,7 +633,7 @@ async fn code_counts_what_a_model_is_asked_about() {
         "The last 30 days. The user wrote 40 messages, on 30 of these days.",
         "- mon (wrote on 4 of them): 09:00 4 on 4 days\n",
         "- fri (wrote on 5 of them): 09:00 5 on 5 days, 14:00 5 on 5 days, 15:00 5 on 5 days\n",
-        "- \"invoices\": 5; fri 15:00 5\n",
+        "- \"invoice\": 10; fri 14:00 5, fri 15:00 5\n",
         "# Tasks that the user added by hand\n\nwed 08:00 1\n",
         "- \"The user writes from 08:00:00 on sun.\"\n",
         "Write at most 3 predictions.",
@@ -530,13 +650,97 @@ async fn code_counts_what_a_model_is_asked_about() {
     assert_eq!(why, "That takes messages on at least 7 different days.");
 }
 
+#[tokio::test]
+async fn all_forms_of_a_word_count_as_one_topic() {
+    let b = bench().await;
+    for (at, day) in days(date(2026, 7, 1), 30).enumerate() {
+        let text = ["Write the invoice.", "Send the invoices.", "How are you?"][at % 3];
+        b.wrote([(day.at(9, 0, 0, 0), text), (day.at(12, 0, 0, 0), "And now?"), (day.at(13, 0, 0, 0), "Fine.")]).await;
+    }
+    let text = b.material(30, date(2026, 7, 31)).await.unwrap().text;
+    assert!(text.contains(": 20; "), "{text}");
+    assert_eq!(text.matches("invoice").count(), 1, "{text}");
+}
+
+#[tokio::test]
+async fn one_busy_evening_is_no_habit() {
+    let b = bench().await;
+    b.wrote(days(date(2026, 7, 1), 30).map(|day| (day.at(9, 0, 0, 0), "Hello."))).await;
+    let found =
+        |material: &Material| b.phase().read(&answer(&[proposed("message", "fri", "20:00", "21:00")]), material).len();
+    for (friday, expected) in [(3, 0), (10, 0), (17, 1)] {
+        b.wrote((0..5).map(|minute| (date(2026, 7, friday).at(20, minute, 0, 0), "Hello."))).await;
+        let material = b.material(30, date(2026, 7, 31)).await.unwrap();
+        assert_eq!(found(&material), expected, "{friday}");
+    }
+}
+
+#[test]
+fn what_is_expected_is_said_in_the_language_of_the_settings() {
+    let message = form(&ALL, hour(22), hour(1));
+    let topic = about(&["invoice", "tax"], &["mon", "wed", "fri"], hour(12), hour(14));
+    for (language, of_message, of_topic) in [
+        (
+            "en",
+            "The user often writes every day from 22:00 to 01:00.",
+            "The user often writes about \"invoice\" or \"tax\" on Mondays, on Wednesdays and on Fridays from 12:00 to 14:00.",
+        ),
+        (
+            "de",
+            "Der Benutzer schreibt oft täglich von 22:00 bis 01:00 Uhr.",
+            "Der Benutzer schreibt oft montags, mittwochs und freitags von 12:00 bis 14:00 Uhr über „invoice“ oder „tax“.",
+        ),
+        (
+            "ja",
+            "ユーザーは毎日の22:00から01:00によくメッセージを書きます。",
+            "ユーザーは月曜日、水曜日と金曜日の12:00から14:00に「invoice」または「tax」についてよくメッセージを書きます。",
+        ),
+        (
+            "xx",
+            "The user often writes every day from 22:00 to 01:00.",
+            "The user often writes about \"invoice\" or \"tax\" on Mondays, on Wednesdays and on Fridays from 12:00 to 14:00.",
+        ),
+    ] {
+        assert_eq!((message.sentence(language).as_str(), topic.sentence(language).as_str()), (of_message, of_topic));
+    }
+    let others = ["es", "fr", "it", "zh"].map(|language| topic.sentence(language));
+    for (at, one) in others.iter().enumerate() {
+        assert!(one.contains("tax") && one.contains("12:00") && !one.contains('{'), "{one}");
+        assert!(!others[..at].contains(one) && *one != topic.sentence("en"), "{one}");
+    }
+}
+
+/// What was sent comes only once the messenger is there again. One that is broken for good holds up nothing for ever.
+#[tokio::test]
+async fn a_day_waits_for_a_messenger_that_is_away() {
+    let b = bench().await;
+    b.wrote(without_habits("away", date(2026, 7, 1), 50, 0.3).into_iter().map(|at| (at, "Hello."))).await;
+    let forecast = b.expect(form(&ALL, hour(8), hour(10)), datetime!(2026-08-01 02:00 UTC)).await;
+    let is_away = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let away = is_away.clone();
+    let parts = ForecastParts {
+        store: b.t.store.clone(),
+        owner: "alice".into(),
+        timezone: "UTC".into(),
+        after_start: Duration::ZERO,
+        is_behind: Arc::new(move |_| away.load(std::sync::atomic::Ordering::Relaxed)),
+    };
+    let job = Forecasts::new(parts, datetime!(2026-08-01 02:00 UTC));
+    let now = datetime!(2026-08-05 01:00 UTC);
+    assert_eq!(job.next(now).await.unwrap(), Did::Nothing);
+    assert_eq!(job.next(now + Duration::DAY).await.unwrap(), Did::Something, "three days after the first one");
+    assert_eq!(b.days_of(forecast).await.len(), 1);
+    assert_eq!(job.next(now + Duration::DAY).await.unwrap(), Did::Nothing);
+    is_away.store(false, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(job.next(now + Duration::DAY).await.unwrap(), Did::Something);
+}
+
 fn answer(predictions: &[Value]) -> Value {
     json!({"predictions": predictions})
 }
 
 fn invoices() -> Value {
-    json!({"what": "topic", "words": ["Invoice"], "weekdays": ["fri"], "from": "12:00", "to": "14:00",
-           "text": "The user works on invoices on Friday afternoons."})
+    json!({"what": "topic", "words": ["Invoice"], "weekdays": ["fri"], "from": "12:00", "to": "14:00"})
 }
 
 #[tokio::test]
@@ -545,7 +749,7 @@ async fn only_what_code_can_check_and_what_has_happened_is_expected() {
     let material = b.material(30, date(2026, 8, 1)).await.unwrap();
     let read = |given: Value| b.phase().read(&answer(&[given]), &material);
     let fine = about(&["invoice"], &["fri"], hour(12), hour(14));
-    let text = "The user works on invoices on Friday afternoons.".to_owned();
+    let text = "The user often writes about \"invoice\" on Fridays from 12:00 to 14:00.".to_owned();
     assert_eq!(read(invoices()), [Written::Forecast(Form { text, ..fine })]);
 
     let changed = |changes: &[(&str, Value)]| {
@@ -569,8 +773,6 @@ async fn only_what_code_can_check_and_what_has_happened_is_expected() {
         ("more than half a day", vec![("to", json!("00:01"))]),
         ("another day", vec![("weekdays", json!(["thu"]))]),
         ("five events only with the end", vec![("from", json!("14:00")), ("to", json!("16:00"))]),
-        ("a long text", vec![("text", json!("The user works. ".repeat(13)))]),
-        ("no text", vec![("text", json!(null))]),
     ] {
         assert!(changed(&changes).is_empty(), "{why}");
     }
@@ -628,12 +830,7 @@ async fn nothing_is_expected_twice_or_soon_after_it_was_dropped() {
     b.wrote(days(date(2026, 8, 1), 90).map(|day| (day.at(7, 10, 0, 0), "What is the weather?"))).await;
     b.wrote(days(date(2026, 8, 1), 90).map(|day| (day.at(12, 10, 0, 0), "Where is the invoice?"))).await;
     let server = ModelServer::start().await;
-    let mut other = invoices();
-    other["text"] = json!("On Fridays the user is busy with an invoice.");
-    // The example of the prompt is one too, if it has happened.
-    let mut example = invoices();
-    (example["to"], example["text"]) = (json!("15:00"), json!("The user works on invoices on Friday afternoons."));
-    let all = answer(&[other.clone(), invoices(), example]).to_string();
+    let all = answer(&[invoices(), invoices()]).to_string();
     let count = async || b.numbers("SELECT COUNT(*) FROM forecasts").await[0];
 
     server.reply(Reply::Text(all.clone()));
@@ -656,16 +853,231 @@ async fn nothing_is_expected_twice_or_soon_after_it_was_dropped() {
     assert!(asked["messages"][1]["content"].as_str().unwrap().contains("# Messages by weekday and hour"));
 }
 
+/// What an owner writes who has no habits but that of being awake from 8 to 22.
+fn without_habits(seed: &str, from: Date, count: i64, each_hour: f64) -> Vec<DateTime> {
+    let mut random = Random::seeded(seed);
+    let hours = days(from, count).flat_map(|day| (8..22).map(move |hour| day.at(hour, 0, 0, 0)));
+    let mut written = Vec::new();
+    for at in hours {
+        if random.share() < each_hour {
+            written.push(at.checked_add(((random.share() * 59.0) as i64).minutes()).unwrap());
+        }
+    }
+    written
+}
+
+/// A day on which nothing was written yet does not count for less than one on which something was.
+#[tokio::test]
+async fn what_is_found_hour_by_hour_is_what_is_found_afterwards() {
+    let (made, end) = (date(2026, 8, 1), date(2026, 8, 24));
+    let written = without_habits("hours", date(2026, 7, 1), 54, 0.15);
+    let of = |b: Bench| async move {
+        for form in [
+            form(&["mon", "tue", "wed", "thu", "fri"], hour(8), hour(10)),
+            form(&ALL, hour(22), hour(1)),
+            form(&ALL, hour(8), hour(9)),
+        ] {
+            b.expect(form, utc(made.at(2, 0, 0, 0))).await;
+        }
+        b
+    };
+    let (live, after) = (of(bench().await).await, of(bench().await).await);
+    after.wrote(written.iter().map(|at| (*at, "Hello."))).await;
+    after.checks(utc(end.at(0, 0, 0, 0))).await;
+    let mut left = written.into_iter().peekable();
+    let mut now = made.at(0, 0, 0, 0);
+    while now <= end.at(0, 0, 0, 0) {
+        let mut come = Vec::new();
+        while let Some(at) = left.next_if(|at| *at < now) {
+            come.push((at, "Hello."));
+        }
+        live.wrote(come).await;
+        live.checks(utc(now)).await;
+        now = now.checked_add(1.hour()).unwrap();
+    }
+    let rows = "SELECT day || ' ' || forecast_id || ' ' || hit || ' ' || others_hit || ' ' || others FROM forecast_days
+                ORDER BY forecast_id, day";
+    let rows = async |b: &Bench| sqlx::query_scalar::<_, String>(rows).fetch_all(&b.t.pool).await.unwrap();
+    let found = rows(&after).await;
+    assert!(found.len() >= 30 && found.iter().any(|row| row.contains(" 1 0 ")), "{found:#?}");
+    assert_eq!(rows(&live).await, found);
+}
+
+/// Nobody writes at night, so whoever is awake writes more in the daytime than at the other times of a day.
+#[tokio::test]
+async fn being_awake_is_no_habit() {
+    let b = bench().await;
+    let (start, made) = (date(2026, 6, 1), date(2026, 8, 1));
+    b.wrote(without_habits("awake", start, 180, 0.12).into_iter().map(|at| (at, "Hello."))).await;
+    let forms = [(10, 20), (8, 22), (9, 12), (10, 14)];
+    for (from, to) in forms {
+        b.expect(form(&ALL, hour(from), hour(to)), utc(made.at(2, 0, 0, 0))).await;
+    }
+    b.checks(utc(date(2026, 11, 20).at(0, 0, 0, 0))).await;
+    for (forecast, hours) in (1..).zip(forms) {
+        assert_ne!(b.state(forecast).await, "kept", "{hours:?}");
+    }
+}
+
+impl Bench {
+    /// A run of Kuang by itself that has ended at this time.
+    async fn told(&self, at: DateTime, kind: &str, hops: u32) {
+        let run =
+            "INSERT INTO runs (thread_id, kind, status, hops, created_at, ended_at) VALUES (1, ?1, 'done', ?2, ?3, ?3)";
+        sqlx::query(run).bind(kind).bind(hops).bind(utc(at)).execute(&self.t.pool).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn an_answer_to_something_that_kuang_has_said_by_itself_shows_no_habit() {
+    for (kind, hops, counts) in [("notice", 0, false), ("chat", 1, false), ("chat", 0, true)] {
+        let b = bench().await;
+        for day in days(date(2026, 6, 1), 75) {
+            b.told(day.at(8, 0, 0, 0), kind, hops).await;
+            b.wrote([(day.at(8, 20, 0, 0), "Done."), (day.at(15, 0, 0, 0), "And now?")]).await;
+        }
+        // Long after it, so it is no answer.
+        b.wrote([(date(2026, 8, 3).at(9, 30, 0, 0), "Something else.")]).await;
+        let forecast = b.expect(form(&["mon", "tue"], hour(8), hour(10)), datetime!(2026-08-01 02:00 UTC)).await;
+        b.checks(datetime!(2026-08-05 01:00 UTC)).await;
+        let hits: Vec<bool> = b.days_of(forecast).await.into_iter().map(|(_, hit)| hit).collect();
+        assert_eq!(hits, [true, counts], "{kind} {hops}");
+    }
+}
+
+/// A topic that the prompt has named comes up because of that.
+#[tokio::test]
+async fn a_prediction_does_not_make_itself_true() {
+    let b = bench().await;
+    for day in days(date(2026, 6, 1), 80) {
+        b.wrote([(day.at(9, 0, 0, 0), "Good morning."), (day.at(12, 30, 0, 0), "Where is the invoice?")]).await;
+    }
+    let forecast = b.expect(about(&["invoice"], &["fri"], hour(12), hour(14)), datetime!(2026-08-01 02:00 UTC)).await;
+    // The prompt of the morning had it on one Friday, and that of the message itself on the next.
+    for (day, hour) in [("2026-08-07", "09"), ("2026-08-14", "12")] {
+        let sql = "INSERT INTO expected (run_id, forecast_id, place, day)
+                   SELECT id, ?, 0, ?2 FROM runs WHERE created_at LIKE ?2 || 'T' || ?3 || '%'";
+        let done = sqlx::query(sql).bind(forecast).bind(day).bind(hour).execute(&b.t.pool).await.unwrap();
+        assert_eq!(done.rows_affected(), 1);
+    }
+    b.checks(datetime!(2026-08-15 01:00 UTC)).await;
+    let hits: Vec<bool> = b.days_of(forecast).await.into_iter().map(|(_, hit)| hit).collect();
+    assert_eq!(hits, [false, true]);
+}
+
+fn proposed(what: &str, weekday: &str, from: &str, to: &str) -> Value {
+    let words = if what == "topic" { json!(["invoice"]) } else { json!([]) };
+    json!({"what": what, "words": words, "weekdays": [weekday], "from": from, "to": to})
+}
+
+/// Invoices at noon and something else in the morning of each day, for so long that each recipe has enough of it.
+async fn with_daily_invoices() -> Bench {
+    let b = bench().await;
+    b.run("INSERT INTO nights (day, job, ended_at) VALUES ('before', 'dreams', '2026-07-31T03:00:00Z')").await;
+    b.wrote(days(date(2026, 5, 1), 180).map(|day| (day.at(7, 10, 0, 0), "What is the weather?"))).await;
+    b.wrote(days(date(2026, 5, 1), 180).map(|day| (day.at(12, 30, 0, 0), "Where is the invoice?"))).await;
+    b.run("UPDATE recipes SET settings = json_set(settings, '$.days_back', 60) WHERE phase = 'prediction'").await;
+    b
+}
+
+#[tokio::test]
+async fn what_is_nearly_expected_already_is_not_expected_once_more() {
+    let b = with_daily_invoices().await;
+    let server = ModelServer::start().await;
+    let count = async || b.numbers("SELECT COUNT(*) FROM forecasts").await[0];
+    let mut night = datetime!(2026-08-10 02:00 UTC);
+    for (given, expected) in [
+        (proposed("topic", "fri", "12:00", "14:00"), 1),
+        // Half of the shorter one.
+        (proposed("topic", "fri", "11:00", "13:00"), 1),
+        (proposed("topic", "fri", "12:00", "20:00"), 1),
+        (proposed("topic", "fri", "10:40", "12:39"), 2),
+        (proposed("topic", "mon", "12:00", "14:00"), 3),
+        (proposed("message", "fri", "12:00", "14:00"), 4),
+    ] {
+        server.reply(Reply::Text(answer(std::slice::from_ref(&given)).to_string()));
+        b.night(&server, night).await;
+        assert_eq!(count().await, expected, "{given}");
+        night += Duration::DAY;
+    }
+}
+
+#[tokio::test]
+async fn at_most_ten_are_checked_at_once() {
+    let b = with_daily_invoices().await;
+    let server = ModelServer::start().await;
+    for from in 0..9 {
+        b.expect(form(&["sun"], hour(from), hour(from + 1)), datetime!(2026-08-09 02:00 UTC)).await;
+    }
+    let two = [proposed("topic", "fri", "12:00", "14:00"), proposed("topic", "mon", "12:00", "14:00")];
+    server.reply(Reply::Text(answer(&two).to_string()));
+    b.night(&server, datetime!(2026-08-10 02:00 UTC)).await;
+    assert_eq!(b.numbers("SELECT COUNT(*) FROM forecasts").await, [10]);
+    // No model is asked for what there is no room for.
+    b.night(&server, datetime!(2026-08-11 02:00 UTC)).await;
+    assert_eq!(server.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn what_stays_undecided_is_dropped() {
+    // On every second day at each of two times, so neither is better than the other.
+    let b = bench().await;
+    let all = days(date(2026, 1, 1), 300).enumerate();
+    b.wrote(all.map(|(at, day)| (day.at(if at % 2 == 0 { 8 } else { 9 }, 0, 0, 0), "Hello."))).await;
+    b.wrote(days(date(2026, 1, 1), 300).map(|day| (day.at(7, 0, 0, 0), "Hello."))).await;
+    // Nobody can say anything of a day without one.
+    let rare = b.expect(form(&["mon"], hour(8), hour(9)), datetime!(2026-03-01 02:00 UTC)).await;
+    b.run("UPDATE forecasts SET checked_until = '2026-08-20' WHERE id = 1").await;
+    b.checks(datetime!(2026-08-28 01:00 UTC)).await;
+    assert_eq!(b.state(rare).await, "checking");
+    b.checks(datetime!(2026-09-01 01:00 UTC)).await;
+    assert_eq!(b.state(rare).await, "dropped", "after 180 days");
+    let slightly: Vec<Checked> = (0..80).map(|day| check(day % 9 < 5, 300, 600)).collect();
+    assert!(!outlook(&slightly[..40], false).unwrap().is_dropped);
+    let last = outlook(&slightly, false).unwrap();
+    assert!(last.is_dropped && last.certainty > 0.8, "{last:?}");
+}
+
+#[tokio::test]
+async fn with_another_time_zone_the_checks_begin_anew() {
+    let mut b = bench().await;
+    b.wrote(
+        days(date(2026, 6, 1), 120).flat_map(|day| {
+            [(day.at(9, 0, 0, 0), "Hello."), (day.at(13, 0, 0, 0), "x"), (day.at(20, 0, 0, 0), "Bye.")]
+        }),
+    )
+    .await;
+    let forecast = b.expect(form(&["mon", "tue"], hour(8), hour(10)), datetime!(2026-08-01 02:00 UTC)).await;
+    b.checks(datetime!(2026-09-01 01:00 UTC)).await;
+    assert_eq!((b.days_of(forecast).await.len(), b.state(forecast).await.as_str()), (9, "checking"));
+    b.timezone = "Asia/Tokyo";
+    b.checks(datetime!(2026-09-01 02:00 UTC)).await;
+    b.checks(datetime!(2026-09-09 01:00 UTC)).await;
+    assert_eq!(b.days_of(forecast).await.len(), 11);
+    assert_eq!(b.state(forecast).await, "checking", "two that count");
+}
+
 const HEADING: &str = "# What may come";
 
-/// A prediction that is kept, about the two hours that begin so many hours from now.
+/// The minutes from now to now.
+fn between(from: i64, to: i64) -> (Time, Time) {
+    let clock = |minutes: i64| {
+        let at = OffsetDateTime::now_utc() + Duration::minutes(minutes);
+        clock(at.hour() as i8, at.minute() as i8, 0, 0)
+    };
+    (clock(from), clock(to))
+}
+
+async fn keep(f: &Fixture, form: Form, certainty: f64) -> i64 {
+    let sql = "INSERT INTO forecasts (form, text, state, certainty, created_at) VALUES (?, ?, 'kept', ?, '2026-01-01T00:00:00Z')";
+    let add = sqlx::query(sql).bind(json!(form).to_string()).bind(&form.text).bind(certainty);
+    add.execute(&f.store.pool).await.unwrap().last_insert_rowid()
+}
+
+/// A prediction that is kept, about the hour that begins so many hours from now.
 async fn kept(f: &Fixture, text: &str, hours: i64) -> i64 {
-    let (from, to) =
-        (OffsetDateTime::now_utc() + Duration::hours(hours), OffsetDateTime::now_utc() + Duration::hours(hours + 2));
-    let clock = |at: OffsetDateTime| clock(at.hour() as i8, at.minute() as i8, 0, 0);
-    let form = json!(Form { text: text.to_owned(), ..form(&ALL, clock(from), clock(to)) }).to_string();
-    let sql = "INSERT INTO forecasts (form, text, state, created_at) VALUES (?, ?, 'kept', '2026-01-01T00:00:00Z')";
-    sqlx::query(sql).bind(form).bind(text).execute(&f.store.pool).await.unwrap().last_insert_rowid()
+    let (from, to) = between(hours * 60, hours * 60 + 60);
+    keep(f, Form { text: text.to_owned(), ..form(&ALL, from, to) }, 0.97).await
 }
 
 /// The section of the last system prompt.
@@ -683,9 +1095,7 @@ fn dreaming(settings: &mut kuang::config::Settings) {
 #[tokio::test]
 async fn a_prompt_has_the_next_three_that_are_kept_and_says_that_they_are_not_certain() {
     let mut f = engine_with(dreaming).await;
-    for (text, hours) in
-        [("It is the third.", 5), ("It is the first.", 1), ("It is the fourth.", 7), ("It is the second.", 3)]
-    {
+    for (text, hours) in [("It is the third.", 5), ("It is the first.", 1), ("It is the second.", 3)] {
         kept(&f, text, hours).await;
     }
     let unsure = kept(&f, "It is not known yet.", 1).await;
@@ -699,25 +1109,68 @@ async fn a_prompt_has_the_next_three_that_are_kept_and_says_that_they_are_not_ce
     let lines = coming(&f).unwrap();
     assert_eq!(lines.len(), 3, "{lines:?}");
     for (line, text) in lines.iter().zip(["It is the first.", "It is the second.", "It is the third."]) {
-        assert!(line.ends_with(&format!(": {text} (expected, not certain)")), "{line}");
-        assert!(line.starts_with("- Today from ") || line.starts_with("- Tomorrow from "), "{line}");
+        let said = |day: &str| format!("- {day}: {text} (expected, not certain)");
+        assert!(*line == said("Today") || *line == said("Tomorrow"), "{line}");
     }
 
     // The same run has the same ones, whatever is kept since, but none that was dropped.
     let sql = "SELECT forecast_id FROM expected WHERE run_id = ? ORDER BY place";
     let saved: Vec<i64> = sqlx::query_scalar(sql).bind(run.id).fetch_all(&f.store.pool).await.unwrap();
-    assert_eq!(saved, [2, 4, 1]);
+    assert_eq!(saved, [2, 3, 1]);
     let run = f.send("And now?").await;
     f.server.reply(calls(&[("task", json!({"action": "list"}))]));
     assert_eq!(f.advance(&run).await, Advance::Again);
     assert_eq!(coming(&f).unwrap().len(), 3);
-    sqlx::query("UPDATE forecasts SET state = 'dropped' WHERE id = 4").execute(&f.store.pool).await.unwrap();
+    sqlx::query("UPDATE forecasts SET state = 'dropped' WHERE id = 3").execute(&f.store.pool).await.unwrap();
     kept(&f, "It is newer.", 1).await;
     f.restart(|_| {});
     f.server.reply(Reply::Text("Yes.".into()));
     f.drive(&run).await;
     let lines = coming(&f).unwrap();
     assert_eq!(lines.len(), 2, "{lines:?}");
+}
+
+/// In an owner's prompt, as the texts of its lines.
+async fn told(f: &Fixture) -> Vec<String> {
+    f.server.reply(Reply::Text("Yes.".into()));
+    f.ask("Hello").await;
+    let lines = coming(f).unwrap_or_default();
+    lines.iter().map(|line| line.split(": ").nth(1).unwrap().replace(" (expected, not certain)", "")).collect()
+}
+
+#[tokio::test]
+async fn of_those_that_expect_the_same_the_most_certain_one_is_told() {
+    let f = engine_with(dreaming).await;
+    let of = |text: &str, from: i64, to: i64| {
+        let (from, to) = between(from, to);
+        Form { text: text.to_owned(), ..form(&ALL, from, to) }
+    };
+    let topic = |text: &str, word: &str, from: i64, to: i64| {
+        let (from, to) = between(from, to);
+        Form { text: text.to_owned(), ..about(&[word], &ALL, from, to) }
+    };
+    keep(&f, of("less certain", 60, 180), 0.96).await;
+    keep(&f, of("certain", 120, 240), 0.99).await;
+    keep(&f, of("later", 241, 301), 0.97).await;
+    assert_eq!(told(&f).await, ["certain", "later"]);
+    // Another event, and the same one in another form of the word.
+    keep(&f, topic("invoice", "invoice", 60, 180), 0.98).await;
+    keep(&f, topic("invoices", "invoices", 60, 240), 0.96).await;
+    assert_eq!(told(&f).await, ["invoice", "certain", "later"]);
+    keep(&f, topic("boat", "boat", 300, 360), 0.999).await;
+    assert_eq!(told(&f).await, ["invoice", "certain", "boat"]);
+    // Nothing is known of it by the clock of today.
+    sqlx::query("UPDATE forecasts SET certainty = NULL WHERE text = 'boat'").execute(&f.store.pool).await.unwrap();
+    assert_eq!(told(&f).await, ["invoice", "certain", "later"]);
+}
+
+#[tokio::test]
+async fn what_has_happened_already_is_not_to_come() {
+    let f = engine_with(dreaming).await;
+    let (from, to) = between(-60, 60);
+    keep(&f, Form { text: "writes".into(), ..form(&ALL, from, to) }, 0.97).await;
+    keep(&f, Form { text: "invoice".into(), ..about(&["invoice"], &ALL, from, to) }, 0.97).await;
+    assert_eq!(told(&f).await, ["invoice"], "the message that asks is one");
 }
 
 #[tokio::test]
@@ -792,11 +1245,12 @@ async fn a_hundred_thousand_messages_are_not_read() {
     let queries = [
         ("what the owner wrote", "FROM messages m INDEXED BY messages_said", "messages_said"),
         ("the tasks by hand", "INDEXED BY tasks_by_hand", "tasks_by_hand"),
-        ("what is expected", "checked_until\n               FROM forecasts", "forecasts_open"),
+        ("what is expected", "checked_until, certainty\n               FROM forecasts", "forecasts_open"),
         ("what is known", "INDEXED BY forecasts_dropped", "forecasts_dropped"),
         ("what was undone", "x.kind = 'forecast'", "changed_item"),
         ("the days", "FROM forecast_days", "PRIMARY KEY"),
-        ("what a run expects", "FROM expected e", "PRIMARY KEY"),
+        ("what a run expects", "FROM expected e JOIN", "PRIMARY KEY"),
+        ("what was named", "FROM expected e INDEXED BY expected_forecast", "expected_forecast"),
     ];
     // It has only those that are still checked.
     support::assert_plans(&queries, &["SCAN forecasts USING INDEX forecasts_open"]).await;

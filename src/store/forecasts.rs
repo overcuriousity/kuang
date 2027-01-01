@@ -10,9 +10,13 @@ use super::Store;
 use super::changes::{Changed, Kind, NewChange, What, record};
 use super::dreams::ForecastState;
 use crate::dream::Form;
+use crate::dream::forecasts::Named;
 use crate::engine::prompt::zoned;
 use crate::error::Error;
-use crate::evolution::rules::{Checked, FORECAST_DAYS, Outlook, outlook};
+use crate::evolution::rules::{Checked, FORECAST_DAYS, FORECAST_OLDEST, outlook};
+
+/// What comes so soon after Kuang has said something by itself counts as an answer to that.
+const ANSWERS_WITHIN: Duration = Duration::HOUR;
 
 /// One that is not dropped.
 #[derive(Debug, Clone, PartialEq)]
@@ -23,6 +27,8 @@ pub struct Forecast {
     pub created_at: OffsetDateTime,
     /// The last day that was looked at, also if that does not count.
     pub checked_until: Option<Date>,
+    /// At the last look. Nothing before the first one by the clock that the owner has now.
+    pub certainty: Option<f64>,
 }
 
 /// A message of the owner.
@@ -32,6 +38,8 @@ pub(crate) struct Wrote {
     pub(crate) at: OffsetDateTime,
     /// Nothing unless it was asked for.
     pub(crate) content: Option<String>,
+    pub(crate) thread: i64,
+    pub(crate) run: i64,
 }
 
 struct Row {
@@ -40,6 +48,7 @@ struct Row {
     state: ForecastState,
     created_at: OffsetDateTime,
     checked_until: Option<String>,
+    certainty: Option<f64>,
 }
 
 impl TryFrom<Row> for Forecast {
@@ -47,13 +56,16 @@ impl TryFrom<Row> for Forecast {
 
     fn try_from(row: Row) -> Result<Self, Error> {
         let checked_until = row.checked_until.map(|day| day.parse()).transpose().map_err(|_| Error::Impossible)?;
-        Ok(Self { id: row.id, form: row.form.0, state: row.state, created_at: row.created_at, checked_until })
+        let Row { id, form, state, created_at, certainty, .. } = row;
+        Ok(Self { id, form: form.0, state, created_at, checked_until, certainty })
     }
 }
 
 impl Store {
     /// The messages that this user has typed in any chat and that have come since then. Commands and the answers to questions
-    /// for approval are no messages, and what Kuang writes in the user's place is hidden.
+    /// for approval are no messages, and what Kuang writes in the user's place is hidden. What
+    /// comes in the hour after Kuang has said something by itself in the same chat is left out too, because it is most often an
+    /// answer to that.
     pub(crate) async fn wrote_since(
         &self,
         username: &str,
@@ -62,7 +74,12 @@ impl Store {
     ) -> Result<Vec<Wrote>, Error> {
         let rows = sqlx::query!(
             r#"SELECT m.created_at AS "came_at: OffsetDateTime", CASE WHEN ?3 THEN m.content END AS "content: String",
-                      (SELECT MIN(sent_at) FROM received WHERE message_id = m.id) AS "sent_at: OffsetDateTime"
+                      m.thread_id AS thread, m.run_id AS run,
+                      (SELECT MIN(sent_at) FROM received WHERE message_id = m.id) AS "sent_at: OffsetDateTime",
+                      (SELECT p.ended_at FROM runs p INDEXED BY runs_told
+                       WHERE p.thread_id = m.thread_id AND (p.kind = 'notice' OR p.hops > 0) AND julianday(p.ended_at) <=
+                         julianday(COALESCE((SELECT MIN(sent_at) FROM received WHERE message_id = m.id), m.created_at))
+                       ORDER BY julianday(p.ended_at) DESC LIMIT 1) AS "told_at: OffsetDateTime"
                FROM messages m INDEXED BY messages_said CROSS JOIN runs r ON r.id = m.run_id
                CROSS JOIN threads t ON t.id = m.thread_id CROSS JOIN oc_users u ON u.id = t.user_id
                WHERE m.role = 'user' AND NOT m.hidden AND julianday(m.created_at) >= julianday(?1)
@@ -72,8 +89,18 @@ impl Store {
             with_content
         );
         let rows = rows.fetch_all(&self.pool).await?.into_iter();
-        let at = |came: OffsetDateTime, sent: Option<OffsetDateTime>| sent.map_or(came, |sent| sent.min(came));
-        Ok(rows.map(|row| Wrote { at: at(row.came_at, row.sent_at), content: row.content }).collect())
+        let wrote = rows.filter_map(|row| {
+            let at = row.sent_at.map_or(row.came_at, |sent| sent.min(row.came_at));
+            let is_answer = row.told_at.is_some_and(|told| at - told < ANSWERS_WITHIN);
+            (!is_answer).then_some(Wrote { at, content: row.content, thread: row.thread, run: row.run })
+        });
+        Ok(wrote.collect())
+    }
+
+    /// When the owner has written since then.
+    pub(crate) async fn owner_wrote_since(&self, since: OffsetDateTime) -> Result<Vec<OffsetDateTime>, Error> {
+        let owner = &*self.owner;
+        Ok(self.wrote_since(owner, since, false).await?.into_iter().map(|wrote| wrote.at).collect())
     }
 
     /// When this user has added a task without a model.
@@ -97,10 +124,16 @@ impl Store {
         let rows = sqlx::query_as!(
             Row,
             r#"SELECT id AS "id!", form AS "form: Json<Form>", state AS "state: ForecastState",
-                      created_at AS "created_at: OffsetDateTime", checked_until
+                      created_at AS "created_at: OffsetDateTime", checked_until, certainty
                FROM forecasts INDEXED BY forecasts_open WHERE state <> 'dropped' ORDER BY id"#
         );
         rows.fetch_all(&self.pool).await?.into_iter().map(Forecast::try_from).collect()
+    }
+
+    /// How many are neither kept nor dropped yet.
+    pub(crate) async fn undecided_forecasts(&self) -> Result<usize, Error> {
+        let open = self.open_forecasts().await?;
+        Ok(open.iter().filter(|forecast| forecast.state == ForecastState::Checking).count())
     }
 
     /// What the newest of these say.
@@ -130,35 +163,86 @@ impl Store {
         now: OffsetDateTime,
         timezone: &str,
     ) -> Result<(), Error> {
-        let day = day.to_string();
+        let (date, day) = (day, day.to_string());
         let mut tx = self.write().await?;
         for (forecast, check) in checks {
-            let open = sqlx::query_scalar!(
+            let open = sqlx::query!(
                 r#"UPDATE forecasts SET checked_until = ?1
                    WHERE id = ?2 AND state <> 'dropped' AND (checked_until IS NULL OR checked_until < ?1)
-                   RETURNING state AS "state: ForecastState""#,
+                   RETURNING state AS "state!: ForecastState", created_at AS "created_at!: OffsetDateTime", counts_after"#,
                 day,
                 forecast
             );
             // It was dropped or checked meanwhile.
-            let Some(state) = open.fetch_optional(&mut *tx).await? else { continue };
-            let Some(Checked { hit, others_hit, others }) = check else { continue };
-            sqlx::query!(
-                "INSERT INTO forecast_days (forecast_id, day, hit, others_hit, others) VALUES (?, ?, ?, ?, ?)",
-                forecast,
-                day,
-                hit,
-                others_hit,
-                others
-            )
-            .execute(&mut *tx)
-            .await?;
-            let checks = counted(&mut tx, *forecast, timezone).await?;
-            let Some(outlook) = outlook(&checks, state == ForecastState::Kept) else { continue };
-            decide(&mut tx, *forecast, state, outlook, now).await?;
+            let Some(open) = open.fetch_optional(&mut *tx).await? else { continue };
+            let undone = last_undone(&mut tx, *forecast).await?.map(|at| zoned(at, timezone).0.date().to_string());
+            // Both are dates as ISO 8601 has them, so the later one is the greater text.
+            let after = open.counts_after.max(undone);
+            if let Some(Checked { hit, others_hit, others }) = check {
+                sqlx::query!(
+                    "INSERT INTO forecast_days (forecast_id, day, hit, others_hit, others) VALUES (?, ?, ?, ?, ?)",
+                    forecast,
+                    day,
+                    hit,
+                    others_hit,
+                    others
+                )
+                .execute(&mut *tx)
+                .await?;
+                let checks = counted(&mut tx, *forecast, after.as_deref().unwrap_or_default()).await?;
+                if let Some(outlook) = outlook(&checks, open.state == ForecastState::Kept) {
+                    let certainty = outlook.certainty;
+                    sqlx::query!("UPDATE forecasts SET certainty = ? WHERE id = ?", certainty, forecast)
+                        .execute(&mut *tx)
+                        .await?;
+                    tracing::debug!(forecast, certainty, "the checks of a prediction were looked at");
+                    if outlook.is_dropped || outlook.is_kept {
+                        let after = if outlook.is_dropped { ForecastState::Dropped } else { ForecastState::Kept };
+                        decide(&mut tx, *forecast, open.state, after, now).await?;
+                        continue;
+                    }
+                }
+            }
+            let began = after.map(|day| day.parse()).transpose().map_err(|_| Error::Impossible)?;
+            let began: Date = began.unwrap_or_else(|| zoned(open.created_at, timezone).0.date());
+            let age = date.since(began).map_err(|_| Error::Impossible)?.get_days();
+            if open.state == ForecastState::Checking && age >= FORECAST_OLDEST {
+                decide(&mut tx, *forecast, open.state, ForecastState::Dropped, now).await?;
+            }
         }
         tx.commit().await?;
         Ok(())
+    }
+
+    /// To be called before days are looked at by this clock. If it is not the one from before, all begins anew with the days
+    /// after this one, because the times of a prediction are others now.
+    pub(crate) async fn check_by_clock_of(&self, timezone: &str, today: Date) -> Result<(), Error> {
+        let today = today.to_string();
+        sqlx::query!(
+            "UPDATE forecasts SET timezone = ?1, certainty = CASE WHEN timezone IS NULL THEN certainty END,
+                                  counts_after = CASE WHEN timezone IS NULL THEN counts_after ELSE ?2 END,
+                                  checked_until = CASE WHEN timezone IS NULL THEN checked_until ELSE ?2 END
+             WHERE state <> 'dropped' AND timezone IS NOT ?1",
+            timezone,
+            today
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Which prompts have named it for a day from this one on.
+    pub(crate) async fn named_since(&self, forecast: i64, since: Date) -> Result<Vec<Named>, Error> {
+        let since = since.to_string();
+        let rows = sqlx::query!(
+            "SELECT r.thread_id AS thread, e.run_id AS \"run!\", e.day FROM expected e INDEXED BY expected_forecast
+             CROSS JOIN runs r ON r.id = e.run_id WHERE e.forecast_id = ? AND e.day >= ?",
+            forecast,
+            since
+        );
+        let rows = rows.fetch_all(&self.pool).await?.into_iter();
+        let named = |day: String| day.parse().map_err(|_| Error::Impossible);
+        rows.map(|row| Ok(Named { thread: row.thread, run: row.run, day: named(row.day)? })).collect()
     }
 
     /// Notes what the prompt of the run expects, in this order, each with the day on which its period begins.
@@ -204,15 +288,18 @@ pub(super) async fn expected(
     rows.map(|row| Ok((row.form.0, row.day.parse().map_err(|_| Error::Impossible)?))).collect()
 }
 
-/// The checks that count, the oldest first.
-async fn counted(db: &mut SqliteConnection, forecast: i64, timezone: &str) -> Result<Vec<Checked>, Error> {
+/// When the owner has last undone something about it.
+async fn last_undone(db: &mut SqliteConnection, forecast: i64) -> Result<Option<OffsetDateTime>, Error> {
     let undone = sqlx::query_scalar!(
         r#"SELECT c.created_at AS "at: OffsetDateTime" FROM changed x CROSS JOIN changes c ON c.id = x.change_id
            WHERE x.kind = 'forecast' AND x.item = ? AND c.what = 'undone' ORDER BY x.change_id DESC LIMIT 1"#,
         forecast
     );
-    let undone = undone.fetch_optional(&mut *db).await?;
-    let after = undone.map(|at| zoned(at, timezone).0.date().to_string()).unwrap_or_default();
+    Ok(undone.fetch_optional(db).await?)
+}
+
+/// The checks of the days after this one, the oldest first.
+async fn counted(db: &mut SqliteConnection, forecast: i64, after: &str) -> Result<Vec<Checked>, Error> {
     Ok(sqlx::query_as!(
         Checked,
         r#"SELECT hit AS "hit: bool", others_hit AS "others_hit: u32", others AS "others: u32"
@@ -224,22 +311,19 @@ async fn counted(db: &mut SqliteConnection, forecast: i64, timezone: &str) -> Re
     .await?)
 }
 
+/// `after` is no state to check in.
 async fn decide(
     db: &mut SqliteConnection,
     forecast: i64,
     state: ForecastState,
-    Outlook { certainty, is_kept, is_dropped }: Outlook,
+    after: ForecastState,
     now: OffsetDateTime,
 ) -> Result<(), Error> {
-    let (what, after) = match (is_kept, is_dropped) {
-        (_, true) => (What::Rejected, ForecastState::Dropped),
-        (true, _) => (What::Approved, ForecastState::Kept),
-        _ => return Ok(()),
-    };
     if after == state {
         return Ok(());
     }
-    tracing::info!(forecast, certainty, ?after, "the checks have decided about a prediction");
+    tracing::info!(forecast, ?after, "the checks have decided about a prediction");
+    let what = if after == ForecastState::Kept { What::Approved } else { What::Rejected };
     let (before, after) = (Some(json!({"state": state})), json!({"state": after}));
     let now = now.to_offset(UtcOffset::UTC);
     let changed = Changed { kind: Kind::Forecast, item: forecast, before, after };
