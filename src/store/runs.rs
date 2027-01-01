@@ -9,7 +9,7 @@ use super::messages::{self, insert};
 use super::threads::touch;
 use super::{
     CallResult, NewMessage, Role, Run, RunKind, RunStatus, Step, StepEnd, StepKind, StepStatus, Store, Usage, Verdict,
-    VerdictSource, verdicts,
+    VerdictSource, origins, verdicts,
 };
 use crate::error::Error;
 
@@ -675,6 +675,7 @@ impl Store {
         else {
             return Ok(false);
         };
+        origins::note_ended(&mut tx, run).await?;
         let mut running = sqlx::query_scalar!(
             r#"SELECT call_id AS "call_id!" FROM steps
                WHERE run_id = ? AND kind = 'tool' AND status = 'started' AND ended_at IS NULL AND call_id IS NOT NULL"#,

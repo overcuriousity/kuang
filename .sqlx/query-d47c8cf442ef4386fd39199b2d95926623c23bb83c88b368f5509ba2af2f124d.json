@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT v.id AS \"id!\", s.name, v.source AS \"source: Source\", v.state AS \"state: VersionState\", v.outside AS \"outside: bool\",\n                      s.purged_at IS NOT NULL AS \"is_purged!: bool\"\n               FROM skill_versions v JOIN skills s ON s.id = v.skill_id\n               WHERE v.source <> 'owner' AND (?3 OR v.outside)\n                 AND (?2 IS NULL OR julianday(v.created_at) >= julianday(?2))\n                 AND (v.run_id = ?1\n                   OR v.id IN (SELECT d.version_id FROM draft_runs r JOIN drafts d ON d.id = r.draft_id WHERE r.run_id = ?1)\n                   OR v.id IN (SELECT a.measured ->> 'to' FROM acts a WHERE a.loop = 'skills' AND a.act = 'rewrite'\n                                 AND (?1 IN (SELECT value FROM json_each(a.measured, '$.failed'))\n                                      OR ?1 IN (SELECT value FROM json_each(a.measured, '$.succeeded')))))",
+  "query": "WITH seen(run, since) AS MATERIALIZED (SELECT value ->> 0, value ->> 1 FROM json_each(?1)),\n             led(version, run) AS (\n               SELECT id, run_id FROM skill_versions WHERE run_id IS NOT NULL\n               UNION ALL SELECT d.version_id, r.run_id FROM drafts d CROSS JOIN draft_runs r ON r.draft_id = d.id\n               WHERE d.version_id IS NOT NULL\n               UNION ALL SELECT a.measured ->> 'to', j.value FROM acts a, json_each(a.measured, '$.failed') j\n               WHERE a.loop = 'skills' AND a.act = 'rewrite'\n               UNION ALL SELECT a.measured ->> 'to', a.measured ->> 'succeeded' FROM acts a\n               WHERE a.loop = 'skills' AND a.act = 'rewrite')\n           SELECT DISTINCT v.id AS \"id!\", s.name, v.source AS \"source: Source\", v.state AS \"state: VersionState\",\n                  v.outside AS \"outside: bool\", s.purged_at IS NOT NULL AS \"is_purged!: bool\"\n           FROM led l CROSS JOIN seen n ON n.run = l.run CROSS JOIN skill_versions v ON v.id = l.version\n           JOIN skills s ON s.id = v.skill_id\n           WHERE v.source <> 'owner' AND (?2 OR v.outside)\n             AND (n.since IS NULL OR julianday(v.created_at) >= julianday(n.since))\n           ORDER BY v.id",
   "describe": {
     "columns": [
       {
@@ -66,7 +66,7 @@
       }
     ],
     "parameters": {
-      "Right": 3
+      "Right": 2
     },
     "nullable": [
       false,
@@ -77,5 +77,5 @@
       false
     ]
   },
-  "hash": "f26f2ddcd2104f892592c9e8fdf3cf7dda3dc5e2254b0b6a362e2d9156980fc1"
+  "hash": "d47c8cf442ef4386fd39199b2d95926623c23bb83c88b368f5509ba2af2f124d"
 }

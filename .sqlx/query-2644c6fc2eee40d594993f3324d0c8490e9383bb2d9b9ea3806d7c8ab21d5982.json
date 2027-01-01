@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT d.run_id, r.aim AS \"aim?: String\"\n               FROM draft_runs d LEFT JOIN confirmed_runs r ON r.id = d.run_id\n                    AND NOT EXISTS (SELECT 1 FROM doubtful_runs WHERE id = d.run_id)\n               WHERE d.draft_id = ? ORDER BY d.run_id DESC",
+  "query": "SELECT d.run_id, r.aim AS \"aim?: String\"\n               FROM draft_runs d LEFT JOIN confirmed_runs r ON r.id = d.run_id\n                    AND NOT EXISTS (SELECT 1 FROM doubtful_runs WHERE id = d.run_id)\n                    AND NOT EXISTS (SELECT 1 FROM unlearned_runs WHERE run_id = d.run_id)\n               WHERE d.draft_id = ? ORDER BY d.run_id DESC",
   "describe": {
     "columns": [
       {
@@ -29,5 +29,5 @@
       true
     ]
   },
-  "hash": "e45d867e6c3d884a7defcf45bd2b02802de71fd77befd521eaf8bff11a0045f5"
+  "hash": "2644c6fc2eee40d594993f3324d0c8490e9383bb2d9b9ea3806d7c8ab21d5982"
 }

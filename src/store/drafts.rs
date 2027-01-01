@@ -227,6 +227,7 @@ impl Store {
             r#"SELECT d.run_id, r.aim AS "aim?: String"
                FROM draft_runs d LEFT JOIN confirmed_runs r ON r.id = d.run_id
                     AND NOT EXISTS (SELECT 1 FROM doubtful_runs WHERE id = d.run_id)
+                    AND NOT EXISTS (SELECT 1 FROM unlearned_runs WHERE run_id = d.run_id)
                WHERE d.draft_id = ? ORDER BY d.run_id DESC"#,
             draft.id
         )

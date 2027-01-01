@@ -6,6 +6,7 @@ use std::path::{Component, Path, PathBuf};
 use oc_kit::OcError;
 use sqlx::types::Json;
 use sqlx::{Acquire, Sqlite, SqliteConnection, Transaction};
+use time::format_description::well_known::Rfc3339;
 use time::{Duration, OffsetDateTime, UtcOffset};
 use url::Url;
 
@@ -190,15 +191,7 @@ impl Store {
                 taken.back.push(thing);
             }
         }
-        for run in view.keys() {
-            sqlx::query!(
-                "INSERT INTO unlearned_runs (run_id, said) VALUES (?1, ?2) ON CONFLICT (run_id) DO UPDATE SET said = said OR ?2",
-                run,
-                is_run
-            )
-            .execute(&mut *tx)
-            .await?;
-        }
+        unlearn(&mut tx, &view, is_run).await?;
         tx.commit().await?;
         self.nudge();
         self.nudge_librarian();
@@ -223,32 +216,33 @@ impl Store {
             kind
         );
         let rows = rows.fetch_all(&mut *db).await?;
-        // A page that was led to from another address is known by both.
-        let meant: BTreeSet<_> = rows
-            .iter()
-            .filter(|row| is_it(&row.address))
-            .map(|row| (row.run, row.sha256.clone(), row.created_at))
-            .collect();
-        let seeds: Vec<_> = meant.iter().map(|(run, _, at)| (*run, Some(*at))).collect();
-        let is_same =
-            |run: i64, sha256: &Option<String>, at| sha256.is_some() && meant.contains(&(run, sha256.clone(), at));
+        // A page that was led to from another address is known by both, in whichever order the run has read them. Its text
+        // was then in view since the first time.
+        let meant: BTreeSet<_> =
+            rows.iter().filter(|row| is_it(&row.address)).map(|row| (row.run, row.sha256.clone())).collect();
+        let (mut seeds, mut is_noted) = (Vec::new(), true);
         for row in rows {
-            if !is_it(&row.address) && !is_same(row.run, &row.sha256, row.created_at) {
+            let is_named = is_it(&row.address);
+            let of = (row.run, row.sha256);
+            if !is_named && (of.1.is_none() || !meant.contains(&of)) {
                 continue;
             }
-            let address = match kind {
-                Read::Page => page_address(&row.address).unwrap_or(row.address),
-                Read::File => row.address,
-            };
-            sqlx::query!(
-                "INSERT OR IGNORE INTO taken_back (kind, address, sha256, created_at) VALUES (?, ?, ?, ?)",
-                kind,
-                address,
-                row.sha256,
-                now
-            )
-            .execute(&mut *db)
-            .await?;
+            seeds.push((row.run, Some(row.created_at)));
+            let sha256 = of.1;
+            is_noted &= sha256.is_some();
+            // Also as it was saved before an update.
+            let plain = if kind == Read::Page { page_address(&row.address) } else { None };
+            for address in plain.iter().filter(|plain| **plain != row.address).chain([&row.address]) {
+                sqlx::query!(
+                    "INSERT OR IGNORE INTO taken_back (kind, address, sha256, created_at) VALUES (?, ?, ?, ?)",
+                    kind,
+                    address,
+                    sha256,
+                    now
+                )
+                .execute(&mut *db)
+                .await?;
+            }
         }
         if seeds.is_empty() {
             return Err(refused(match kind {
@@ -256,44 +250,85 @@ impl Store {
                 Read::File => "No run has read this file. Give its path in the workspace.",
             }));
         }
-        let is_noted = meant.iter().all(|(_, sha256, _)| sha256.is_some());
         Ok((in_view(db, seeds, true).await?, is_noted))
     }
+}
+
+/// What the owner has taken back of what a run has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Gone {
+    /// All of it: the run itself, or one that it is a worker of.
+    Run,
+    /// A page or a file that it has in view.
+    Read,
+}
+
+async fn gone(db: &mut SqliteConnection, run: i64) -> Result<Option<Gone>, Error> {
+    let of = sqlx::query!(
+        r#"WITH RECURSIVE led(run) AS (
+             SELECT ?1 UNION SELECT w.parent_run FROM led JOIN workers w ON w.run_id = led.run WHERE w.parent_run IS NOT NULL)
+           SELECT EXISTS (SELECT 1 FROM led CROSS JOIN taken_back t ON t.kind = 'run' AND t.address = CAST(led.run AS TEXT))
+                    AS "is_run!: bool",
+                  EXISTS (SELECT 1 FROM taken_back WHERE kind IN ('page','file')) AS "is_any_read!: bool""#,
+        run
+    );
+    let of = of.fetch_one(&mut *db).await?;
+    if of.is_run || !of.is_any_read {
+        return Ok(of.is_run.then_some(Gone::Run));
+    }
+    let behind = Json(behind(db, run).await?);
+    // Of what was read before its text was noted, nobody can say whether it is the same when it is read again.
+    let seeds = sqlx::query!(
+        r#"SELECT r.run_id AS "run!: i64", r.created_at AS "at!: OffsetDateTime"
+           FROM json_each(?1) n CROSS JOIN readings r ON r.run_id = n.value
+           CROSS JOIN taken_back t ON t.kind = r.kind AND t.address = r.address
+           WHERE r.sha256 = t.sha256
+             OR t.sha256 IS NULL AND r.sha256 IS NULL AND julianday(r.created_at) <= julianday(t.created_at)
+           UNION ALL
+           SELECT m.run_id, m.created_at
+           FROM json_each(?1) n CROSS JOIN messages m ON m.run_id = n.value CROSS JOIN files f ON f.message_id = m.id
+           CROSS JOIN taken_back t ON t.kind = 'file' AND t.address = f.workspace_path AND t.sha256 = f.sha256"#,
+        behind
+    );
+    let seeds: Vec<_> = seeds.fetch_all(&mut *db).await?.into_iter().map(|row| (row.run, Some(row.at))).collect();
+    Ok(in_view(db, seeds, true).await?.contains_key(&run).then_some(Gone::Read))
 }
 
 /// Refuses to save anything from a run that the owner has taken back, or from a worker of it, and, if it is marked as
 /// `outside`, from one that has something in view that they have taken everything back from. To be called in the
 /// transaction that saves it, because they can do so while a judge is asked.
 pub(super) async fn check_learnable(db: &mut SqliteConnection, run: i64, outside: bool) -> Result<(), Error> {
-    let is_run = sqlx::query_scalar!(
-        r#"WITH RECURSIVE led(run) AS (
-             SELECT ?1 UNION SELECT w.parent_run FROM led JOIN workers w ON w.run_id = led.run WHERE w.parent_run IS NOT NULL)
-           SELECT EXISTS (SELECT 1 FROM led CROSS JOIN taken_back t ON t.kind = 'run' AND t.address = CAST(led.run AS TEXT))
-             AS "is_run!: bool""#,
-        run
-    );
-    if is_run.fetch_one(&mut *db).await? {
-        return Err(refused(
+    match gone(db, run).await? {
+        Some(Gone::Run) => Err(refused(
             "The user has taken back what came from this run, so nothing of it is saved. Go on without saving it.",
-        ));
-    }
-    if !outside {
-        return Ok(());
-    }
-    // Of what was read before its text was noted, nobody can say whether it is the same when it is read again.
-    let seeds = sqlx::query_scalar!(
-        r#"SELECT r.run_id FROM taken_back t CROSS JOIN readings r INDEXED BY readings_address
-             ON r.kind = t.kind AND r.address = t.address
-           WHERE r.sha256 = t.sha256
-             OR t.sha256 IS NULL AND r.sha256 IS NULL AND julianday(r.created_at) <= julianday(t.created_at)"#
-    );
-    let seeds = seeds.fetch_all(&mut *db).await?;
-    if in_view(db, seeds.into_iter().map(|run| (run, None)).collect(), true).await?.contains_key(&run) {
-        return Err(refused(
+        )),
+        Some(Gone::Read) if outside => Err(refused(
             "The user has taken back what was learned from a page or a file that you have read, so nothing of this \
              conversation is saved. Go on without saving it.",
-        ));
+        )),
+        _ => Ok(()),
     }
+}
+
+/// Notes that nothing is learned from a run that ends after all that it has was taken back. To be called in the transaction
+/// that ends it: what ended before, [`Store::undo_from`] has noted, and nothing is learned from a run that goes on.
+pub(super) async fn note_ended(db: &mut SqliteConnection, run: i64) -> Result<(), Error> {
+    if let Some(gone) = gone(db, run).await? {
+        unlearn(db, &View::from([(run, None)]), gone == Gone::Run).await?;
+    }
+    Ok(())
+}
+
+async fn unlearn(db: &mut SqliteConnection, view: &View, said: bool) -> Result<(), Error> {
+    let listed = listed(view)?;
+    sqlx::query!(
+        "INSERT INTO unlearned_runs (run_id, said) SELECT value ->> 0, ?2 FROM json_each(?1) WHERE TRUE
+         ON CONFLICT (run_id) DO UPDATE SET said = said OR excluded.said",
+        listed,
+        said
+    )
+    .execute(db)
+    .await?;
     Ok(())
 }
 
@@ -330,63 +365,131 @@ async fn in_view(
     later: bool,
 ) -> Result<View, Error> {
     let mut view = View::new();
-    // From which run on up to which one each part of a conversation is done with. The first runs come first, so that the
-    // others are in such a part already.
+    // From which run on up to which one each part of a conversation is done with.
     let mut parts: Vec<(i64, std::ops::RangeInclusive<i64>)> = Vec::new();
-    open.sort_unstable_by_key(|(run, _)| std::cmp::Reverse(*run));
-    while let Some((run, since)) = open.pop() {
-        let is_known = match view.get(&run) {
-            None => false,
-            Some(None) => true,
-            Some(Some(known)) => since.is_some_and(|since| since >= *known),
-        };
-        if is_known {
-            continue;
+    while !open.is_empty() {
+        // The first runs come first, so that the others are in such a part already.
+        open.sort_unstable();
+        let mut new = View::new();
+        for (run, since) in open.drain(..) {
+            let is_known = match view.get(&run) {
+                None => false,
+                Some(None) => true,
+                Some(Some(known)) => since.is_some_and(|since| since >= *known),
+            };
+            if !is_known {
+                view.insert(run, since);
+                new.insert(run, since);
+            }
         }
-        view.insert(run, since);
+        let listed = listed(&new)?;
         let workers = sqlx::query_scalar!(
-            r#"SELECT w.run_id AS "run!" FROM workers w JOIN runs r ON r.id = w.run_id
-               WHERE w.parent_run = ?1 AND (?2 IS NULL OR julianday(r.created_at) >= julianday(?2))"#,
-            run,
-            since
+            r#"WITH seen(run, since) AS (SELECT value ->> 0, value ->> 1 FROM json_each(?))
+               SELECT w.run_id AS "run!" FROM seen n CROSS JOIN workers w ON w.parent_run = n.run
+               CROSS JOIN runs r ON r.id = w.run_id
+               WHERE n.since IS NULL OR julianday(r.created_at) >= julianday(n.since)"#,
+            listed
         );
         open.extend(workers.fetch_all(&mut *db).await?.into_iter().map(|run| (run, None)));
         if !later {
             continue;
         }
-        let report = sqlx::query!(
-            r#"SELECT f.report_run AS "run!: i64", r.ended_at AS "ended_at: OffsetDateTime"
-               FROM workers w JOIN workflows f ON f.id = w.workflow_id JOIN runs r ON r.id = w.run_id
-               WHERE w.run_id = ? AND f.report_run IS NOT NULL"#,
-            run
+        let reports = sqlx::query!(
+            r#"WITH seen(run) AS (SELECT value ->> 0 FROM json_each(?))
+               SELECT f.report_run AS "run!: i64", r.ended_at AS "ended_at: OffsetDateTime"
+               FROM seen n CROSS JOIN workers w ON w.run_id = n.run CROSS JOIN workflows f ON f.id = w.workflow_id
+               CROSS JOIN runs r ON r.id = w.run_id
+               WHERE f.report_run IS NOT NULL"#,
+            listed
         );
-        open.extend(report.fetch_optional(&mut *db).await?.map(|report| (report.run, report.ended_at)));
-        let thread = sqlx::query_scalar!("SELECT thread_id FROM runs WHERE id = ?", run);
-        let thread = thread.fetch_one(&mut *db).await?;
-        if parts.iter().any(|(of, part)| *of == thread && part.contains(&run)) {
-            continue;
+        open.extend(reports.fetch_all(&mut *db).await?.into_iter().map(|report| (report.run, report.ended_at)));
+        let threads = sqlx::query!(
+            r#"WITH seen(run) AS (SELECT value ->> 0 FROM json_each(?))
+               SELECT r.id AS "run!: i64", r.thread_id FROM seen n CROSS JOIN runs r ON r.id = n.run ORDER BY r.id"#,
+            listed
+        );
+        for row in threads.fetch_all(&mut *db).await? {
+            let (run, thread) = (row.run, row.thread_id);
+            if parts.iter().any(|(of, part)| *of == thread && part.contains(&run)) {
+                continue;
+            }
+            // One that greets after `/new` has nothing of those before it.
+            let greeting = sqlx::query_scalar!(
+                r#"SELECT id AS "id!" FROM runs n INDEXED BY runs_thread
+                   WHERE thread_id = ? AND id > ? AND kind <> 'notice' AND kind = 'chat' AND hops = 0
+                     AND (SELECT hidden FROM messages WHERE run_id = n.id ORDER BY id LIMIT 1)
+                   ORDER BY id LIMIT 1"#,
+                thread,
+                run
+            );
+            let last = greeting.fetch_optional(&mut *db).await?.map_or(i64::MAX, |greeting| greeting - 1);
+            let after = sqlx::query_scalar!(
+                r#"SELECT id AS "id!" FROM runs INDEXED BY runs_thread
+                   WHERE thread_id = ? AND id > ? AND id <= ? AND kind <> 'notice'"#,
+                thread,
+                run,
+                last
+            );
+            open.extend(after.fetch_all(&mut *db).await?.into_iter().map(|run| (run, None)));
+            parts.push((thread, run..=last));
         }
-        // One that greets after `/new` has nothing of those before it.
-        let greeting = sqlx::query_scalar!(
-            r#"SELECT id AS "id!" FROM runs n INDEXED BY runs_thread
-               WHERE thread_id = ? AND id > ? AND kind <> 'notice' AND kind = 'chat' AND hops = 0
-                 AND (SELECT hidden FROM messages WHERE run_id = n.id ORDER BY id LIMIT 1)
-               ORDER BY id LIMIT 1"#,
-            thread,
-            run
-        );
-        let last = greeting.fetch_optional(&mut *db).await?.map_or(i64::MAX, |greeting| greeting - 1);
-        let after = sqlx::query_scalar!(
-            r#"SELECT id AS "id!" FROM runs INDEXED BY runs_thread
-               WHERE thread_id = ? AND id > ? AND id <= ? AND kind <> 'notice' ORDER BY id DESC"#,
-            thread,
-            run,
-            last
-        );
-        open.extend(after.fetch_all(&mut *db).await?.into_iter().map(|run| (run, None)));
-        parts.push((thread, run..=last));
     }
     Ok(view)
+}
+
+/// A view as one argument of a query.
+type Listed = Json<Vec<(i64, Option<String>)>>;
+
+fn listed(view: &View) -> Result<Listed, Error> {
+    let one = |(run, since): (&i64, &Option<OffsetDateTime>)| {
+        let since = since.map(|since| since.format(&Rfc3339).map_err(OcError::internal)).transpose()?;
+        Ok((*run, since))
+    };
+    Ok(Json(view.iter().map(one).collect::<Result<_, Error>>()?))
+}
+
+/// The run itself and all that it can have in view something of: the other way round than [`in_view`], and without the times.
+/// So only these have to be looked at for a single run, however much was ever taken back.
+async fn behind(db: &mut SqliteConnection, run: i64) -> Result<BTreeSet<i64>, Error> {
+    let (mut known, mut open) = (BTreeSet::new(), vec![run]);
+    while let Some(run) = open.pop() {
+        if !known.insert(run) {
+            continue;
+        }
+        let thread = sqlx::query_scalar!("SELECT thread_id FROM runs WHERE id = ?", run);
+        let thread = thread.fetch_one(&mut *db).await?;
+        let greeting = sqlx::query_scalar!(
+            r#"SELECT id AS "id!" FROM runs n INDEXED BY runs_thread
+               WHERE thread_id = ? AND id <= ? AND kind <> 'notice' AND kind = 'chat' AND hops = 0
+                 AND (SELECT hidden FROM messages WHERE run_id = n.id ORDER BY id LIMIT 1)
+               ORDER BY id DESC LIMIT 1"#,
+            thread,
+            run
+        );
+        let first = greeting.fetch_optional(&mut *db).await?.unwrap_or_default();
+        let before = sqlx::query_scalar!(
+            r#"SELECT id AS "id!" FROM runs INDEXED BY runs_thread
+               WHERE thread_id = ? AND id BETWEEN ? AND ? AND kind <> 'notice'"#,
+            thread,
+            first,
+            run
+        );
+        known.extend(before.fetch_all(&mut *db).await?);
+        let from = sqlx::query_scalar!(
+            r#"SELECT w.parent_run AS "run!: i64" FROM runs r INDEXED BY runs_thread CROSS JOIN workers w ON w.run_id = r.id
+               WHERE r.thread_id = ?1 AND r.id BETWEEN ?2 AND ?3 AND r.kind <> 'notice' AND w.parent_run IS NOT NULL
+               UNION
+               SELECT w.run_id FROM runs r INDEXED BY runs_thread
+               CROSS JOIN workflows f INDEXED BY workflows_report ON f.report_run = r.id
+               CROSS JOIN workers w ON w.workflow_id = f.id
+               WHERE r.thread_id = ?1 AND r.id BETWEEN ?2 AND ?3 AND r.kind <> 'notice'"#,
+            thread,
+            first,
+            run
+        );
+        open.extend(from.fetch_all(&mut *db).await?);
+    }
+    Ok(known)
 }
 
 /// What one source has saved from there.
@@ -411,44 +514,49 @@ type Found = (BTreeMap<i64, Vec<Thing>>, Vec<FromSource>);
 async fn learned(db: &mut SqliteConnection, view: &View, is_run: bool) -> Result<Found, Error> {
     let mut things = Vec::new();
     let mut by_source = Vec::new();
-    for (run, since) in view {
-        let memories = sqlx::query!(
-            r#"SELECT id, content, state AS "state: MemoryState", source AS "source: Source", outside AS "outside: bool",
-                      purged_at IS NOT NULL AS "is_purged!: bool"
-               FROM memories WHERE run_id = ?1 AND source <> 'owner'
-                 AND (?3 OR outside AND NOT stated AND source <> 'harvest')
-                 AND (?2 IS NULL OR julianday(created_at) >= julianday(?2))"#,
-            run,
-            since,
-            is_run
-        );
-        for row in memories.fetch_all(&mut *db).await? {
-            of(&mut by_source, row.source).memories.push(row.id);
-            let is_out = matches!(row.state, MemoryState::Deleted | MemoryState::Rejected);
-            if !is_out || row.is_purged {
-                things.push(Thing { kind: Kind::Memory, item: row.id, text: row.content, outside: row.outside });
-            }
+    let listed = listed(view)?;
+    let memories = sqlx::query!(
+        r#"WITH seen(run, since) AS MATERIALIZED (SELECT value ->> 0, value ->> 1 FROM json_each(?1))
+           SELECT m.id AS "id!", content, state AS "state: MemoryState", source AS "source: Source",
+                  outside AS "outside: bool", purged_at IS NOT NULL AS "is_purged!: bool"
+           FROM memories m CROSS JOIN seen n ON n.run = m.run_id
+           WHERE source <> 'owner' AND (?2 OR outside AND NOT stated AND source <> 'harvest')
+             AND (n.since IS NULL OR julianday(created_at) >= julianday(n.since))
+           ORDER BY m.id"#,
+        listed,
+        is_run
+    );
+    for row in memories.fetch_all(&mut *db).await? {
+        of(&mut by_source, row.source).memories.push(row.id);
+        let is_out = matches!(row.state, MemoryState::Deleted | MemoryState::Rejected);
+        if !is_out || row.is_purged {
+            things.push(Thing { kind: Kind::Memory, item: row.id, text: row.content, outside: row.outside });
         }
-        let versions = sqlx::query!(
-            r#"SELECT v.id AS "id!", s.name, v.source AS "source: Source", v.state AS "state: VersionState", v.outside AS "outside: bool",
-                      s.purged_at IS NOT NULL AS "is_purged!: bool"
-               FROM skill_versions v JOIN skills s ON s.id = v.skill_id
-               WHERE v.source <> 'owner' AND (?3 OR v.outside)
-                 AND (?2 IS NULL OR julianday(v.created_at) >= julianday(?2))
-                 AND (v.run_id = ?1
-                   OR v.id IN (SELECT d.version_id FROM draft_runs r JOIN drafts d ON d.id = r.draft_id WHERE r.run_id = ?1)
-                   OR v.id IN (SELECT a.measured ->> 'to' FROM acts a WHERE a.loop = 'skills' AND a.act = 'rewrite'
-                                 AND (?1 IN (SELECT value FROM json_each(a.measured, '$.failed'))
-                                      OR ?1 IN (SELECT value FROM json_each(a.measured, '$.succeeded')))))"#,
-            run,
-            since,
-            is_run
-        );
-        for row in versions.fetch_all(&mut *db).await? {
-            of(&mut by_source, row.source).versions.push(row.id);
-            if row.state != VersionState::Rejected || row.is_purged {
-                things.push(Thing { kind: Kind::Version, item: row.id, text: row.name, outside: row.outside });
-            }
+    }
+    let versions = sqlx::query!(
+        r#"WITH seen(run, since) AS MATERIALIZED (SELECT value ->> 0, value ->> 1 FROM json_each(?1)),
+             led(version, run) AS (
+               SELECT id, run_id FROM skill_versions WHERE run_id IS NOT NULL
+               UNION ALL SELECT d.version_id, r.run_id FROM drafts d CROSS JOIN draft_runs r ON r.draft_id = d.id
+               WHERE d.version_id IS NOT NULL
+               UNION ALL SELECT a.measured ->> 'to', j.value FROM acts a, json_each(a.measured, '$.failed') j
+               WHERE a.loop = 'skills' AND a.act = 'rewrite'
+               UNION ALL SELECT a.measured ->> 'to', a.measured ->> 'succeeded' FROM acts a
+               WHERE a.loop = 'skills' AND a.act = 'rewrite')
+           SELECT DISTINCT v.id AS "id!", s.name, v.source AS "source: Source", v.state AS "state: VersionState",
+                  v.outside AS "outside: bool", s.purged_at IS NOT NULL AS "is_purged!: bool"
+           FROM led l CROSS JOIN seen n ON n.run = l.run CROSS JOIN skill_versions v ON v.id = l.version
+           JOIN skills s ON s.id = v.skill_id
+           WHERE v.source <> 'owner' AND (?2 OR v.outside)
+             AND (n.since IS NULL OR julianday(v.created_at) >= julianday(n.since))
+           ORDER BY v.id"#,
+        listed,
+        is_run
+    );
+    for row in versions.fetch_all(&mut *db).await? {
+        of(&mut by_source, row.source).versions.push(row.id);
+        if row.state != VersionState::Rejected || row.is_purged {
+            things.push(Thing { kind: Kind::Version, item: row.id, text: row.name, outside: row.outside });
         }
     }
     let mut changes: BTreeMap<i64, Vec<Thing>> = BTreeMap::new();

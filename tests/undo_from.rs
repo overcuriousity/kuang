@@ -10,7 +10,7 @@ use kuang::store::changes::{Kind, Source};
 use kuang::store::memories::{self, MemoryState, NewMemory, Relation};
 use kuang::store::origins::Origin;
 use kuang::store::skills::NewVersion;
-use kuang::store::{Added, AskedBy, NewTask, TaskChange, TaskMode, TaskStatus};
+use kuang::store::{Added, AskedBy, NewTask, RunStatus, TaskChange, TaskMode, TaskStatus};
 use serde_json::json;
 use support::engine::{Fixture, calls, engine, engine_with};
 use support::model_server::Reply;
@@ -328,10 +328,35 @@ async fn a_conversation_of_a_thousand_runs_is_gone_through_at_once() {
     let started = std::time::Instant::now();
     service.undo_from(&user, &Origin::Page(site.url("/page"))).await.unwrap();
     let took = started.elapsed();
-    assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+    assert!(took < std::time::Duration::from_millis(500), "{took:?}");
     // The last hundred began with a greeting after `/new`.
     let seen: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM unlearned_runs").fetch_one(pool).await.unwrap();
     assert_eq!(seen, 901);
+    // One more in the older part, as it ends.
+    let sql = "INSERT INTO messages (thread_id, run_id, role, content, hidden, created_at)
+               SELECT thread_id, id, 'user', 'Hi', 0, created_at FROM runs WHERE id = ?";
+    sqlx::query("UPDATE messages SET hidden = 0").execute(pool).await.unwrap();
+    let last = next_run(&f, pool).await;
+    sqlx::query(sql).bind(last).execute(pool).await.unwrap();
+    let started = std::time::Instant::now();
+    assert!(f.store.store.end_run(last, RunStatus::Done, None).await.unwrap());
+    let took = started.elapsed();
+    assert!(took < std::time::Duration::from_millis(500), "{took:?}");
+    assert_eq!(unlearned(&f, last).await, Some(false));
+}
+
+/// One that goes on, in the conversation of the last run.
+async fn next_run(f: &Fixture, pool: &sqlx::SqlitePool) -> i64 {
+    let sql = "INSERT INTO runs (thread_id, kind, status, created_at)
+               SELECT thread_id, 'chat', 'running', ? FROM runs WHERE id = (SELECT MAX(id) FROM runs WHERE thread_id <> ?)";
+    let run = sqlx::query(sql).bind(support::pages::now()).bind(f.thread).execute(pool).await.unwrap();
+    run.last_insert_rowid()
+}
+
+/// Nothing if something can be learned from the run, and otherwise whether what was said in it counts too.
+async fn unlearned(f: &Fixture, run: i64) -> Option<bool> {
+    let sql = "SELECT said FROM unlearned_runs WHERE run_id = ?";
+    sqlx::query_scalar(sql).bind(run).fetch_optional(&f.store.pool).await.unwrap()
 }
 
 #[tokio::test]
@@ -447,4 +472,81 @@ async fn saving_is_less_strict_again_only_without_the_runs_that_the_step_has_cou
         let steps: i64 = sqlx::query_scalar("SELECT steps FROM stricter").fetch_one(pool).await.unwrap();
         assert_eq!((steps, taken.back.len()), if withheld { (1, 1) } else { (0, 2) }, "{taken:?}");
     }
+}
+
+#[tokio::test]
+async fn nothing_is_learned_from_later_turns_that_have_the_page_in_view() {
+    let (f, site) = (engine().await, site().await);
+    f.server.reply(calls(&[("fetch_url", json!({"url": site.url("/page")}))]));
+    f.server.reply(Reply::Text("Read.".into()));
+    f.ask("Read it").await;
+    f.service().undo_from(&f.user().await, &Origin::Page(site.url("/page"))).await.unwrap();
+    f.server.reply(Reply::Text("At nine.".into()));
+    let later = f.ask("When does it open?").await.id;
+    assert_eq!(unlearned(&f, later).await, Some(false));
+    let other = f.store.store.thread(f.store.user, Some("b"), kuang::store::Origin::Web).await.unwrap().id;
+    f.server.reply(Reply::Text("Yes.".into()));
+    let run = f.store.store.enqueue(other, f.first("Hello")).await.unwrap();
+    assert_eq!(unlearned(&f, f.drive(&run).await.id).await, None);
+    // What greets after `/new` has nothing of it in view.
+    let hidden = kuang::store::NewMessage { hidden: true, ..f.first("Greet") };
+    f.server.reply(Reply::Text("Hello.".into()));
+    let run = f.store.store.enqueue(f.thread, hidden).await.unwrap();
+    assert_eq!(unlearned(&f, f.drive(&run).await.id).await, None);
+    f.server.reply(Reply::Text("Yes.".into()));
+    assert_eq!(unlearned(&f, f.ask("Well?").await.id).await, None);
+}
+
+#[tokio::test]
+async fn nothing_is_learned_from_a_worker_that_was_started_by_a_run_after_it_was_taken_back() {
+    let f = engine().await;
+    let run = f.ask("Hello").await.id;
+    f.service().undo_from(&f.user().await, &Origin::Run(run)).await.unwrap();
+    let (pool, now) = (&f.store.pool, support::pages::now());
+    let sql = "INSERT INTO workflows (thread_id, parent_run, created_at) VALUES (?, ?, ?)";
+    let flow = sqlx::query(sql).bind(f.thread).bind(run).bind(now).execute(pool).await.unwrap().last_insert_rowid();
+    let mut parent = run;
+    for depth in [1, 2] {
+        let thread = f.store.store.thread(f.store.user, Some(&format!("w{depth}")), kuang::store::Origin::Web).await;
+        let sql = "INSERT INTO runs (thread_id, kind, status, created_at) VALUES (?, 'worker', 'running', ?)";
+        let worker = sqlx::query(sql).bind(thread.unwrap().id).bind(now).execute(pool).await.unwrap();
+        let worker = worker.last_insert_rowid();
+        let sql = "INSERT INTO workers (run_id, workflow_id, parent_run, depth, profile, objective, seconds)
+                   VALUES (?, ?, ?, ?, 'full_worker', 'x', 60)";
+        let row = sqlx::query(sql).bind(worker).bind(flow).bind(parent).bind(depth);
+        row.execute(pool).await.unwrap();
+        assert!(f.store.store.end_run(worker, RunStatus::Done, None).await.unwrap());
+        assert_eq!(unlearned(&f, worker).await, Some(true));
+        parent = worker;
+    }
+}
+
+#[tokio::test]
+async fn a_report_of_a_worker_that_has_read_the_page_is_known_too() {
+    let (f, site) = (engine().await, site().await);
+    let worker = saved_from(&f, &site.url("/page"), SAVED).await;
+    f.service().undo_from(&f.user().await, &Origin::Page(site.url("/page"))).await.unwrap();
+    let (pool, now) = (&f.store.pool, support::pages::now());
+    let sql = "INSERT INTO runs (thread_id, kind, status, created_at) VALUES (?, 'chat', 'running', ?)";
+    let report = sqlx::query(sql).bind(f.thread).bind(now).execute(pool).await.unwrap().last_insert_rowid();
+    let sql = "INSERT INTO workflows (thread_id, parent_run, report_run, created_at) VALUES (?, ?, ?, ?)";
+    let flow = sqlx::query(sql).bind(f.thread).bind(report).bind(report).bind(now).execute(pool).await.unwrap();
+    let sql =
+        "INSERT INTO workers (run_id, workflow_id, depth, profile, objective, seconds) VALUES (?, ?, 1, 'x', 'x', 60)";
+    sqlx::query(sql).bind(worker).bind(flow.last_insert_rowid()).execute(pool).await.unwrap();
+    assert!(f.store.store.end_run(report, RunStatus::Done, None).await.unwrap());
+    assert_eq!(unlearned(&f, report).await, Some(false));
+}
+
+#[tokio::test]
+async fn a_page_that_was_read_before_it_was_led_to_is_known_by_both_addresses() {
+    let (f, site) = (engine().await, site().await);
+    f.server.reply(calls(&[("fetch_url", json!({"url": site.url("/page")}))]));
+    f.server.reply(calls(&[("fetch_url", json!({"url": site.url("/old")}))]));
+    f.server.reply(Reply::Text("Read.".into()));
+    f.ask("Read both").await;
+    f.service().undo_from(&f.user().await, &Origin::Page(site.url("/old"))).await.unwrap();
+    let sql = "SELECT address FROM taken_back ORDER BY address";
+    let known: Vec<String> = sqlx::query_scalar(sql).fetch_all(&f.store.pool).await.unwrap();
+    assert_eq!(known, [site.url("/old"), site.url("/page")]);
 }

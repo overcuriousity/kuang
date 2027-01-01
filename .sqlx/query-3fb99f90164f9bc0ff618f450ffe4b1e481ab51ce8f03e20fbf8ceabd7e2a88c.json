@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT w.parent_run AS \"run!: i64\" FROM runs r INDEXED BY runs_thread CROSS JOIN workers w ON w.run_id = r.id\n               WHERE r.thread_id = ?1 AND r.id BETWEEN ?2 AND ?3 AND r.kind <> 'notice' AND w.parent_run IS NOT NULL\n               UNION\n               SELECT w.run_id FROM runs r INDEXED BY runs_thread\n               CROSS JOIN workflows f INDEXED BY workflows_report ON f.report_run = r.id\n               CROSS JOIN workers w ON w.workflow_id = f.id\n               WHERE r.thread_id = ?1 AND r.id BETWEEN ?2 AND ?3 AND r.kind <> 'notice'",
+  "describe": {
+    "columns": [
+      {
+        "name": "run!: i64",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "workers",
+            "name": "parent_run"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "3fb99f90164f9bc0ff618f450ffe4b1e481ab51ce8f03e20fbf8ceabd7e2a88c"
+}

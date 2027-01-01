@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT id AS \"id!\" FROM runs INDEXED BY runs_thread\n               WHERE thread_id = ? AND id BETWEEN ? AND ? AND kind <> 'notice'",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "0f104307d4ad88860c2636cd431da165a7b75e47dd97a6b72d829ee81a037e4e"
+}

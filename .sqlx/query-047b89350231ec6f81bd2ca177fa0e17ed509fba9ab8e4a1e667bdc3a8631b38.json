@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT id AS \"id!\" FROM runs n INDEXED BY runs_thread\n               WHERE thread_id = ? AND id <= ? AND kind <> 'notice' AND kind = 'chat' AND hops = 0\n                 AND (SELECT hidden FROM messages WHERE run_id = n.id ORDER BY id LIMIT 1)\n               ORDER BY id DESC LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "047b89350231ec6f81bd2ca177fa0e17ed509fba9ab8e4a1e667bdc3a8631b38"
+}

@@ -1801,3 +1801,17 @@ async fn the_server_writes_skills_only_if_it_is_to() {
         assert_eq!(!endpoint.requests().is_empty(), wanted);
     }
 }
+
+#[tokio::test]
+async fn a_run_that_was_taken_back_is_not_tried_again() {
+    let b = bench().await;
+    let run = b.run(SAVES[0]).await;
+    b.server.reply(Reply::Text("I do not know.".into()));
+    assert_eq!(b.finish().await, 1);
+    assert_eq!(b.drafts().await, [("trying".to_owned(), vec![run])]);
+    b.sql("INSERT INTO unlearned_runs (run_id, said) VALUES (?, 0)", run).await;
+    let asked = b.server.requests().len();
+    assert!(b.finish_at(NOW + PAUSE).await <= 1);
+    assert_eq!(b.server.requests().len(), asked);
+    assert!(b.drafts().await.iter().all(|(status, _)| status != "trying"), "{:?}", b.drafts().await);
+}

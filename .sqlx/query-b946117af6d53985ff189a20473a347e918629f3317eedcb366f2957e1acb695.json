@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT r.run_id AS \"run!: i64\", r.created_at AS \"at!: OffsetDateTime\"\n           FROM json_each(?1) n CROSS JOIN readings r ON r.run_id = n.value\n           CROSS JOIN taken_back t ON t.kind = r.kind AND t.address = r.address\n           WHERE r.sha256 = t.sha256\n             OR t.sha256 IS NULL AND r.sha256 IS NULL AND julianday(r.created_at) <= julianday(t.created_at)\n           UNION ALL\n           SELECT m.run_id, m.created_at\n           FROM json_each(?1) n CROSS JOIN messages m ON m.run_id = n.value CROSS JOIN files f ON f.message_id = m.id\n           CROSS JOIN taken_back t ON t.kind = 'file' AND t.address = f.workspace_path AND t.sha256 = f.sha256",
+  "describe": {
+    "columns": [
+      {
+        "name": "run!: i64",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "readings",
+            "name": "run_id"
+          }
+        }
+      },
+      {
+        "name": "at!: OffsetDateTime",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "readings",
+            "name": "created_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "b946117af6d53985ff189a20473a347e918629f3317eedcb366f2957e1acb695"
+}

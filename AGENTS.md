@@ -164,7 +164,7 @@ Taking back by source (`Store::undo_from` in `src/store/origins.rs`):
 
 - `readings` has each page and file that a run has read, every redirect too, by the address as `page_address` and `file_address` write it. A new tool that reads from outside has to note it there (`Toolbox::noted`). Each result of a search is a reading of its own. What a command reads is not known. A page counts as in view in the later runs of its conversation until `/new`, and in the workers and reports that came from them.
 - It undoes the changes of these runs one by one, newest first, each in a savepoint of the one transaction. A task with a text of somebody else stays. What cannot be undone is named with the reason.
-- `taken_back` and `unlearned_runs` keep it from being learned again. `origins::check_learnable` has to be asked in the transaction that saves something for a run, because the owner can take it back while a judge is asked. The drafts, the harvest, the cases, the revisions of skills and the loop of tasks leave out `unlearned_runs`, and so must whatever else learns from runs.
+- `taken_back` and `unlearned_runs` keep it from being learned again. A run is in `unlearned_runs` from the undo on, or, if it ends later and has in view what was taken back, or is a worker of a run that was, from its end on (`origins::note_ended`, in the transaction that ends it). So whatever reads the table must look only at runs that have ended. `origins::check_learnable` has to be asked in the transaction that saves something for a run, because the owner can take it back while a judge is asked. The drafts, the harvest, the cases, the revisions of skills and the loop of tasks leave out `unlearned_runs`, and so must whatever else learns from runs.
 
 The night (`src/evolution/night.rs`, `sweep.rs`, `src/store/{keeping,purged,nights}.rs`):
 
@@ -251,7 +251,7 @@ Each of these has one writer:
 | `shown`, with what was left out | `Store::look_up`, once for each run |
 | `told_acts` | `Store::tell_acts`, with the message itself |
 | `readings` | `Toolbox::noted`, before the run goes on |
-| `taken_back`, `unlearned_runs` | `Store::undo_from` |
+| `taken_back`, `unlearned_runs` | `Store::undo_from`; the second also the end of a run, `Store::end_open_run` |
 | `nights`, and whatever deletes for good | the housekeeping |
 
 A model only answers a question. Code counts, compares and acts, and no model is asked for a number.

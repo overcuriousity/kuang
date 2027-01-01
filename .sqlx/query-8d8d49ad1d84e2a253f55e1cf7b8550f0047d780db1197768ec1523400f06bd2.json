@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT f.report_run AS \"run!: i64\", r.ended_at AS \"ended_at: OffsetDateTime\"\n               FROM workers w JOIN workflows f ON f.id = w.workflow_id JOIN runs r ON r.id = w.run_id\n               WHERE w.run_id = ? AND f.report_run IS NOT NULL",
+  "query": "WITH seen(run) AS (SELECT value ->> 0 FROM json_each(?))\n               SELECT f.report_run AS \"run!: i64\", r.ended_at AS \"ended_at: OffsetDateTime\"\n               FROM seen n CROSS JOIN workers w ON w.run_id = n.run CROSS JOIN workflows f ON f.id = w.workflow_id\n               CROSS JOIN runs r ON r.id = w.run_id\n               WHERE f.report_run IS NOT NULL",
   "describe": {
     "columns": [
       {
@@ -34,5 +34,5 @@
       true
     ]
   },
-  "hash": "b429321e78bb3fa3173ee06e44421c41cf36d5536a2ef70af57058cced68e1d5"
+  "hash": "8d8d49ad1d84e2a253f55e1cf7b8550f0047d780db1197768ec1523400f06bd2"
 }

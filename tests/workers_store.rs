@@ -1111,7 +1111,7 @@ async fn neither_the_keeper_nor_a_run_reads_through_all_that_has_ever_run() {
             assert!(!step.starts_with("SCAN") || light || of_owner, "{step}: {query}");
         }
     }
-    assert_eq!(naming_one, 22);
+    assert_eq!(naming_one, 24);
     found.sort_unstable();
     let mut wanted = of_runs.map(|(name, _)| name);
     wanted.sort_unstable();
