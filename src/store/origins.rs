@@ -14,7 +14,7 @@ use super::changes::{Kind, NewChange, Source, Undone, What, record, undo};
 use super::memories::MemoryState;
 use super::skills::VersionState;
 use super::tasks::{self, TaskRow};
-use super::{RunKind, Store, TaskStatus, runs, texts};
+use super::{RunKind, Store, TaskStatus, lineage, memories, runs, texts};
 use crate::error::Error;
 use crate::evolution::odds::{Counts, better};
 use crate::evolution::rules::{SOURCE_CERTAINTY, SOURCE_DAYS, SOURCE_FEWEST};
@@ -187,6 +187,14 @@ impl Store {
                 None => taken.back.extend(things),
                 Some(why) => taken.left.extend(things.into_iter().map(|thing| Left { thing, why: why.clone() })),
             }
+        }
+        // What was dreamt of something that stays goes too, because it can still say what came from there.
+        let from_there: Vec<i64> = by_source.iter().flat_map(|of| of.memories.iter().copied()).collect();
+        for dream in lineage::dreamt_of(&mut tx, &from_there).await? {
+            let Some(gone) = memories::retired(&mut tx, dream.id).await? else { continue };
+            record(&mut tx, NewChange::by_owner(What::Deleted, now), &[gone]).await?;
+            let (text, outside) = (dream.content, dream.outside);
+            taken.back.push(Thing { kind: Kind::Memory, item: dream.id, text, outside });
         }
         for task in all_tasks(&mut tx).await? {
             take_back_task(&mut tx, task, &view, is_run, now, &mut taken).await?;

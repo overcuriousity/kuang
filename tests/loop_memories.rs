@@ -127,6 +127,26 @@ async fn a_memory_that_misled_every_time_is_retired_and_not_again_for_the_same_r
     assert_eq!((state(&f, memory).await, acts(&f).await.len()), (MemoryState::Deleted, 2));
 }
 
+#[tokio::test]
+async fn what_was_dreamt_of_a_memory_that_harms_goes_and_comes_back_with_it() {
+    let f = engine_with(|_| {}).await;
+    let (boat, dog) =
+        (put(&f, "The user has a boat.", Source::Chat).await, put(&f, "The user has a dog.", Source::Chat).await);
+    let dream = support::dream(&f.store, "The user likes water.", &[boat, dog], now()).await;
+    let other = support::dream(&f.store, "The user likes animals.", &[dog], now()).await;
+    let states = async || [state(&f, boat).await, state(&f, dream).await, state(&f, dog).await, state(&f, other).await];
+    for _ in 0..4 {
+        uses(&f, boat, Verdict::Met, false, true).await;
+    }
+    weigh(&f).await;
+    let (gone, there) = (MemoryState::Deleted, MemoryState::Active);
+    assert_eq!(states().await, [gone, gone, there, there]);
+    let change = f.store.store.changes(1, None).await.unwrap().remove(0);
+    assert_eq!(acts(&f).await.len(), 1);
+    assert!(matches!(f.store.store.undo(change.id, now()).await.unwrap(), Undone::Done(_)));
+    assert_eq!(states().await, [there; 4]);
+}
+
 /// The text could have been written so that a judge says of a true memory that it misled the answer.
 #[tokio::test]
 async fn what_a_judge_says_after_text_from_outside_retires_no_memory() {

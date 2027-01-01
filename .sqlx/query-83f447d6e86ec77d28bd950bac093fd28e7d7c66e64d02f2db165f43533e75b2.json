@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "WITH at_hand AS MATERIALIZED (\n             SELECT id AS skill, version_id AS version FROM skills WHERE purged_at IS NULL AND version_id IS NOT NULL\n             -- Those that undoing a change puts in use again. One that is suspended waits for that.\n             UNION SELECT s.id, CAST(c.before ->> 'version_id' AS INTEGER) FROM skills s\n               CROSS JOIN changed c INDEXED BY changed_item ON c.kind = 'skill' AND c.item = s.id\n               JOIN changes h ON h.id = c.change_id\n               WHERE s.purged_at IS NULL AND c.before ->> 'version_id' IS NOT NULL\n                 AND (s.version_id IS NULL OR julianday(h.created_at) > julianday(?3))),\n           tasks_at_hand AS MATERIALIZED (\n             SELECT id, outside AND NOT cleared AS uncleared, content_run, prompt_run FROM tasks\n             WHERE purged_at IS NULL AND (status <> 'completed' OR julianday(ended_at) > julianday(?3)))\n           SELECT x.run_id AS \"run!: i64\" FROM drafts d JOIN draft_runs x ON x.draft_id = d.id\n           LEFT JOIN skill_versions v ON v.id = d.version_id LEFT JOIN skills s ON s.id = v.skill_id\n           WHERE d.status = 'trying' OR s.id IS NOT NULL AND s.purged_at IS NULL AND (v.state <> 'rejected' OR EXISTS (\n             SELECT 1 FROM changed c CROSS JOIN changes h ON h.id = c.change_id\n             WHERE c.kind = 'version' AND c.item = v.id AND c.after ->> 'state' = 'rejected'\n               AND julianday(h.created_at) > julianday(?3)))\n           UNION SELECT run_id FROM cases INDEXED BY cases_active WHERE state = 'active' AND run_id IS NOT NULL\n           UNION SELECT x.run_id FROM at_hand s CROSS JOIN skill_reads x ON x.version_id = s.version\n             WHERE x.run_id > MAX(\n               (SELECT run FROM skill_runs_after),\n               COALESCE((SELECT run_id FROM skill_reads WHERE version_id = s.version\n                         ORDER BY run_id DESC LIMIT 1 OFFSET ?1), 0))\n           UNION SELECT v.run_id FROM at_hand s CROSS JOIN skill_versions v ON v.id = s.version\n             WHERE v.run_id IS NOT NULL AND v.id IN (SELECT id FROM uncleared_versions)\n           UNION SELECT CAST(j.value AS INTEGER) FROM at_hand s CROSS JOIN acts a ON a.loop = 'skills' AND a.item = s.skill\n               AND a.act = 'rewrite' AND a.measured ->> 'to' = s.version, json_tree(a.measured) j\n             WHERE s.version IN (SELECT id FROM uncleared_versions)\n               AND (j.path = '$.failed' OR j.fullkey = '$.succeeded' AND j.value IS NOT NULL)\n           UNION SELECT run_id FROM memories m\n             WHERE purged_at IS NULL AND outside AND run_id IS NOT NULL\n               AND NOT EXISTS (SELECT 1 FROM cleared_memories WHERE id = m.id)\n           -- A dream is judged by what its sources had in view.\n           UNION SELECT s.run_id FROM dreamt d CROSS JOIN memories m ON m.id = d.item\n               JOIN dreamt_from f ON f.dream_id = d.dream_id JOIN memories s ON s.id = f.memory_id\n             WHERE d.kind = 'memory' AND m.source = 'dream' AND m.purged_at IS NULL AND m.outside\n               AND s.outside AND s.run_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM cleared_memories WHERE id = m.id)\n           UNION SELECT content_run FROM tasks_at_hand WHERE uncleared AND content_run IS NOT NULL\n           UNION SELECT prompt_run FROM tasks_at_hand WHERE uncleared AND prompt_run IS NOT NULL\n           UNION SELECT CAST(j.value AS INTEGER) FROM tasks_at_hand t CROSS JOIN acts a ON a.loop = 'tasks' AND a.item = t.id\n               AND a.act = 'rewrite', json_each(a.measured, '$.from') j\n             WHERE t.uncleared AND j.value IS NOT NULL\n           -- One that is done once a month is judged by runs that are older than any other.\n           UNION SELECT w.run_id FROM tasks_at_hand t CROSS JOIN workflows f INDEXED BY workflows_task ON f.task_id = t.id\n               CROSS JOIN workers w ON w.workflow_id = f.id\n             WHERE w.parent_run IS NULL AND f.id >= COALESCE(\n               (SELECT id FROM workflows WHERE task_id = t.id ORDER BY id DESC LIMIT 1 OFFSET ?2), 0)",
+  "describe": {
+    "columns": [
+      {
+        "name": "run!: i64",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "draft_runs",
+            "name": "run_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "83f447d6e86ec77d28bd950bac093fd28e7d7c66e64d02f2db165f43533e75b2"
+}

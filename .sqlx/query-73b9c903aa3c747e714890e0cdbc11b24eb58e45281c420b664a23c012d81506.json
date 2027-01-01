@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "WITH RECURSIVE behind(id) AS (\n                 SELECT ?\n                 UNION SELECT m.id FROM behind b JOIN memories n ON n.id = b.id AND n.source IN ('dream','merge')\n                 JOIN memories m ON m.replaced_by = n.id\n                 UNION SELECT f.memory_id FROM behind b JOIN dreamt d ON d.kind = 'memory' AND d.item = b.id\n                 JOIN dreamt_from f ON f.dream_id = d.dream_id)\n               SELECT DISTINCT m.run_id FROM behind b JOIN memories m ON m.id = b.id\n               WHERE m.outside AND m.source NOT IN ('dream','merge')",
+  "describe": {
+    "columns": [
+      {
+        "name": "run_id",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "memories",
+            "name": "run_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "73b9c903aa3c747e714890e0cdbc11b24eb58e45281c420b664a23c012d81506"
+}

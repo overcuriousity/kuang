@@ -1,0 +1,50 @@
+{
+  "db_name": "SQLite",
+  "query": "WITH RECURSIVE made(id) AS (\n             SELECT value FROM json_each(?1)\n             UNION SELECT n.id FROM made JOIN memories m ON m.id = made.id\n             JOIN memories n ON n.id = m.replaced_by AND n.source IN ('dream','merge')\n             UNION SELECT d.item FROM made JOIN dreamt_from f ON f.memory_id = made.id\n             JOIN dreamt d ON d.dream_id = f.dream_id AND d.kind = 'memory')\n           SELECT m.id AS \"id!\", m.content, m.outside AS \"outside: bool\" FROM made JOIN memories m ON m.id = made.id\n           WHERE m.source = 'dream' AND m.state = 'active' AND m.id NOT IN (SELECT value FROM json_each(?1))\n           ORDER BY m.id",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "memories",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "content",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "memories",
+            "name": "content"
+          }
+        }
+      },
+      {
+        "name": "outside: bool",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "memories",
+            "name": "outside"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "dd883bb0ec617698be4f566c39ec8926f676ff9a17d0431c93cab08358d869d6"
+}

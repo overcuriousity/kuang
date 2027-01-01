@@ -29,6 +29,52 @@ impl Store {
         );
         Ok(rows.fetch_all(&self.pool).await?.into_iter().map(|row| (row.one, row.other)).collect())
     }
+
+    /// The runs from which a dream has its text from outside, by way of what it was made from, and whether these are all.
+    pub(crate) async fn runs_behind_dream(&self, memory: i64) -> Result<(Vec<i64>, bool), Error> {
+        let rows = sqlx::query_scalar!(
+            r#"WITH RECURSIVE behind(id) AS (
+                 SELECT ?
+                 UNION SELECT m.id FROM behind b JOIN memories n ON n.id = b.id AND n.source IN ('dream','merge')
+                 JOIN memories m ON m.replaced_by = n.id
+                 UNION SELECT f.memory_id FROM behind b JOIN dreamt d ON d.kind = 'memory' AND d.item = b.id
+                 JOIN dreamt_from f ON f.dream_id = d.dream_id)
+               SELECT DISTINCT m.run_id FROM behind b JOIN memories m ON m.id = b.id
+               WHERE m.outside AND m.source NOT IN ('dream','merge')"#,
+            memory
+        );
+        let runs = rows.fetch_all(&self.pool).await?;
+        let is_known = !runs.is_empty() && runs.iter().all(Option::is_some);
+        Ok((runs.into_iter().flatten().collect(), is_known))
+    }
+}
+
+/// A memory that a dream has written.
+pub(super) struct Dreamt {
+    pub(super) id: i64,
+    pub(super) content: String,
+    pub(super) outside: bool,
+}
+
+/// The active ones that were made from one of these, also by way of another dream or of what was merged from one. What the
+/// owner has edited since is theirs.
+pub(super) async fn dreamt_of(db: &mut SqliteConnection, memories: &[i64]) -> Result<Vec<Dreamt>, Error> {
+    let memories = Json(memories);
+    Ok(sqlx::query_as!(
+        Dreamt,
+        r#"WITH RECURSIVE made(id) AS (
+             SELECT value FROM json_each(?1)
+             UNION SELECT n.id FROM made JOIN memories m ON m.id = made.id
+             JOIN memories n ON n.id = m.replaced_by AND n.source IN ('dream','merge')
+             UNION SELECT d.item FROM made JOIN dreamt_from f ON f.memory_id = made.id
+             JOIN dreamt d ON d.dream_id = f.dream_id AND d.kind = 'memory')
+           SELECT m.id AS "id!", m.content, m.outside AS "outside: bool" FROM made JOIN memories m ON m.id = made.id
+           WHERE m.source = 'dream' AND m.state = 'active' AND m.id NOT IN (SELECT value FROM json_each(?1))
+           ORDER BY m.id"#,
+        memories
+    )
+    .fetch_all(db)
+    .await?)
 }
 
 /// Notes that this memory is what two dreams say together.

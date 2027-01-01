@@ -319,6 +319,11 @@ async fn needed(db: &mut SqliteConnection, now: OffsetDateTime) -> Result<Needed
            UNION SELECT run_id FROM memories m
              WHERE purged_at IS NULL AND outside AND run_id IS NOT NULL
                AND NOT EXISTS (SELECT 1 FROM cleared_memories WHERE id = m.id)
+           -- A dream is judged by what its sources had in view.
+           UNION SELECT s.run_id FROM dreamt d CROSS JOIN memories m ON m.id = d.item
+               JOIN dreamt_from f ON f.dream_id = d.dream_id JOIN memories s ON s.id = f.memory_id
+             WHERE d.kind = 'memory' AND m.source = 'dream' AND m.purged_at IS NULL AND m.outside
+               AND s.outside AND s.run_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM cleared_memories WHERE id = m.id)
            UNION SELECT content_run FROM tasks_at_hand WHERE uncleared AND content_run IS NOT NULL
            UNION SELECT prompt_run FROM tasks_at_hand WHERE uncleared AND prompt_run IS NOT NULL
            UNION SELECT CAST(j.value AS INTEGER) FROM tasks_at_hand t CROSS JOIN acts a ON a.loop = 'tasks' AND a.item = t.id

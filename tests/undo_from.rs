@@ -61,6 +61,33 @@ async fn all_that_came_from_one_page_goes_and_nothing_else() {
     assert_eq!((again.back.len(), again.left.len()), (0, 0));
 }
 
+/// Also those that were made from another dream, and from what the owner had deleted before.
+#[tokio::test]
+async fn what_was_dreamt_of_it_goes_with_it() {
+    let (f, site, now) = (engine().await, site().await, support::pages::now());
+    saved_from(&f, &site.url("/page"), SAVED).await;
+    saved_from(&f, &site.url("/other"), "The shed is green.").await;
+    let store = &f.store.store;
+    let first = support::dream(&f.store, "Likes gates.", &[1, 2], now).await;
+    let second = support::dream(&f.store, "Likes what opens.", &[first], now).await;
+    let other = support::dream(&f.store, "Likes sheds.", &[2], now).await;
+    let own = support::dream(&f.store, "Likes walls.", &[1], now).await;
+    store.edit_memory(own, "I like walls.", now).await.unwrap();
+    store.delete_memory(1).await.unwrap();
+    let taken = f.service().undo_from(&f.user().await, &Origin::Page(site.url("/page"))).await.unwrap();
+    let texts: Vec<_> = taken.back.iter().map(|thing| thing.text.as_str()).collect();
+    assert_eq!((texts, taken.left.len()), (vec!["Likes gates.", "Likes what opens."], 0), "{taken:?}");
+    for (id, is_there) in [(first, false), (second, false), (other, true), (2, true)] {
+        let state = store.memory(id).await.unwrap().unwrap().state;
+        assert_eq!(state, if is_there { MemoryState::Active } else { MemoryState::Deleted }, "{id}");
+    }
+    assert_eq!(state(&f, "I like walls.").await, [MemoryState::Active]);
+    // Each can come back.
+    let change = store.changes(1, None).await.unwrap().remove(0);
+    store.undo(change.id, now).await.unwrap();
+    assert_eq!(state(&f, "Likes what opens.").await, [MemoryState::Active]);
+}
+
 #[tokio::test]
 async fn a_page_that_nobody_has_read_is_refused() {
     let f = engine().await;
