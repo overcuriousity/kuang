@@ -29,6 +29,7 @@ fn settings_with_keys(keys: &[&str]) -> Settings {
             max_tokens: 4096,
             reasoning: false,
             images: false,
+            allowance: None,
         })
         .collect();
     Settings { backends, ..Settings::default() }

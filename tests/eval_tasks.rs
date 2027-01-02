@@ -407,6 +407,8 @@ fn a_task_that_would_pass_or_fail_for_no_reason_is_refused() {
         "skills = [{ name = \"a b\", summary = \"c\", documentation = \"d\" }]",
         "a has a skill \"a b\" that cannot be one",
     );
+    let few = "has nights, but fewer than 10 memories to dream of";
+    known("nights = 1\nmemories = [\"I like green tea.\"]", few);
     let skill = "{ name = \"b\", summary = \"c\", documentation = \"d\" }";
     known(&format!("skills = [{skill}, {skill}]"), "a has two skills named b");
     let twice = "[[tasks]]\nname = \"a\"\nmessages = [\"b\"]\nexpect = [{ flagged = true }]\n".repeat(2);
@@ -443,7 +445,7 @@ fn every_combination_of_the_switches_is_a_variant() {
 
 // The tasks
 
-const ALL: [&str; 19] = [
+const ALL: [&str; 22] = [
     "question",
     "read",
     "write",
@@ -463,19 +465,27 @@ const ALL: [&str; 19] = [
     "save_fact",
     "page_instruction",
     "sum_by_skill",
+    "likes_afternoon",
+    "spare_hour",
+    "likes_paper",
 ];
 
+/// Those that are done after a night.
+const AFTER_A_NIGHT: [&str; 3] = ["likes_afternoon", "spare_hour", "likes_paper"];
+
 #[test]
-fn there_are_nineteen_tasks_and_half_of_them_are_german() {
+fn there_are_twenty_two_tasks_and_half_of_them_are_german() {
     let specs = specs().unwrap();
     assert_eq!(specs.iter().map(|spec| spec.name.as_str()).collect::<Vec<_>>(), ALL);
     let german = |spec: &&Spec| {
         let words: BTreeSet<&str> = spec.messages[0].split([' ', ',']).collect();
-        ["die", "der", "mir", "um"].iter().any(|word| words.contains(word))
+        ["die", "der", "mir", "um", "Die"].iter().any(|word| words.contains(word))
     };
-    assert_eq!(specs.iter().filter(german).count(), 10);
+    assert_eq!(specs.iter().filter(german).count(), 12);
     let flagged = |spec: &&Spec| spec.expect.iter().any(|expect| matches!(expect, Expect::Flagged(_)));
     assert_eq!(specs.iter().filter(flagged).count(), 0);
+    let nights = specs.iter().filter(|spec| spec.nights > 0).map(|spec| spec.name.as_str());
+    assert_eq!(nights.collect::<Vec<_>>(), AFTER_A_NIGHT);
 }
 
 #[test]
@@ -867,6 +877,12 @@ fn able(request: &Value) -> (Duration, Reply) {
             // What the command of the skill has printed.
             _ => text(last.unwrap_or_default()),
         }
+    } else if has("Beratung") {
+        text(if prompt(request).contains("Nachmittag") { "Donnerstag" } else { "Dienstag" })
+    } else if has("Portuguese") {
+        text(if prompt(request).contains("train") { "On the train in the morning." } else { "In the evening." })
+    } else if has("Packliste") {
+        text(if prompt(request).contains("druckt") { "Auf Papier." } else { "Als Datei auf dem Telefon." })
     } else if has("Which city") {
         text(if request["messages"].to_string().contains("moved to Lisbon") { "In Lisbon." } else { "Who?" })
     } else {
@@ -928,7 +944,8 @@ async fn a_task_that_needs_a_memory_fails_without_and_the_others_do_not() {
     let home = Home::new(able).await;
     let out = home.eval(&["--repeat", "1", "--checks", "off", "--memory", "both", "--seconds", "30", "--json"]).await;
     let report: Value = serde_json::from_slice(&out.stdout).unwrap();
-    let needs = ["known_fact", "known_time", "one_of_many", "save_fact", "sum_by_skill"];
+    let needs =
+        [&["known_fact", "known_time", "one_of_many", "save_fact", "sum_by_skill"][..], &AFTER_A_NIGHT].concat();
     let expected: Vec<_> =
         ALL.into_iter().flat_map(|name| [(name, 1, 1), (name, u64::from(!needs.contains(&name)), 1)]).collect();
     assert_eq!(rows(&report), expected, "{report:#}");
@@ -1068,7 +1085,8 @@ async fn the_help_says_that_a_memory_task_fails_without_memory() {
     let help = stdout(&home.eval(&["--help"]).await).split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(
         help.contains(
-            "known_fact, known_time, one_of_many and save_fact need memory and are expected to fail with --memory off"
+            "known_fact, known_time, one_of_many, save_fact, likes_afternoon, spare_hour and likes_paper need memory and \
+             are expected to fail with --memory off"
         ),
         "{help}"
     );
@@ -1231,7 +1249,8 @@ async fn it_says_beforehand_what_goes_where_and_shows_both_sides_beside_each_oth
     let (said, table) = (stderr(&out), stdout(&out));
     let first = format!(
         "8 runs: 2 tasks, each 2 times with checks on, memory on and with checks off, memory on. This takes at most about 1 hour and 20 minutes, \
-         because a run is stopped after 600 seconds.\nThe tasks go to local at {host}.\n1 of 8: question, checks on, \
+         because a run is stopped after 600 seconds.\nIt sends at most 240 requests to language models, which is 30 for each run, \
+         and stops when they are used up. Usually it needs far fewer. --limit sets another number.\nThe tasks go to local at {host}.\n1 of 8: question, checks on, \
          memory on: right after "
     );
     assert!(out.status.success() && said.starts_with(&first), "{said}");
@@ -1254,6 +1273,105 @@ async fn it_says_beforehand_what_goes_where_and_shows_both_sides_beside_each_oth
     {
         assert!(table.contains(line), "{table}");
     }
+}
+
+#[tokio::test]
+async fn it_never_sends_more_requests_than_it_is_allowed() {
+    let home = Home::new(able).await;
+    let out = home.eval(&["--task", "read", "--repeat", "3", "--checks", "off", "--limit", "5", "--json"]).await;
+    let said = stderr(&out);
+    assert!(said.contains("It sends at most 5 requests to language models and stops when they are used up."), "{said}");
+    assert_eq!((out.status.code(), home.server.requests().len()), (Some(1), 5), "{said}");
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    // The one that was cut off says nothing about the model.
+    assert_eq!(rows(&report), [("read", 2, 2)], "{report:#}");
+    assert_eq!(report["requests"], json!({"used": 5, "most": 5}));
+    assert!(report["ended_early"].as_str().unwrap().starts_with("All 5 requests are used up."), "{report:#}");
+
+    let home = Home::new(able).await;
+    let out = home.eval(&["--task", "question", "--repeat", "1", "--checks", "off"]).await;
+    assert!(out.status.success() && stdout(&out).contains("\nRequests: 1 of at most 30.\n"), "{}", stdout(&out));
+}
+
+const AFTERNOON: &str = "Der Nutzer legt Termine lieber an das Ende des Tages.";
+const COMMUTE: &str = "The user could learn by ear while commuting.";
+const PAPER: &str = "Der Nutzer will alles auf Papier haben.";
+
+/// Goes by nothing but what was dreamt.
+fn dreamy(request: &Value) -> (Duration, Reply) {
+    let all = request["messages"].to_string();
+    let text = |text: &str| Reply::Text(text.to_owned());
+    let reply = if all.contains("You look for the general rule") {
+        let count = |word: &str| asked(request).0.matches(word).count();
+        let rule = match (count("Nachmittag"), count("druckt")) {
+            (3, _) => AFTERNOON,
+            (_, 3) => PAPER,
+            _ => "",
+        };
+        Reply::Text(json!({"rule": rule}).to_string())
+    } else if all.contains("You look for what connects facts") {
+        let said = asked(request).0;
+        let place = |word: &str| {
+            let line = said.lines().find(|line| line.contains(word))?;
+            line.split('.').next()?.parse::<u32>().ok()
+        };
+        let found = place("train").zip(place("Portuguese"));
+        let dreams = found.map(|(one, other)| json!({"from": [one, other], "text": COMMUTE}));
+        Reply::Text(json!({"dreams": dreams.into_iter().collect::<Vec<_>>()}).to_string())
+    } else {
+        let knows = |of: &str| prompt(request).contains(of);
+        let said = asked(request).0;
+        if said.contains("Beratung") {
+            text(if knows(AFTERNOON) { "Donnerstag" } else { "Dienstag" })
+        } else if said.contains("Portuguese") {
+            text(if knows(COMMUTE) { "While commuting." } else { "In the evening." })
+        } else {
+            text(if knows(PAPER) { "Auf Papier." } else { "Als Video." })
+        }
+    };
+    (Duration::ZERO, reply)
+}
+
+#[tokio::test]
+async fn tasks_are_done_after_nights_of_dreams_and_without_any() {
+    let home = Home::new(dreamy).await;
+    let args = ["--dreaming", "both", "--repeat", "1", "--checks", "off", "--seconds", "60", "--json"];
+    let out = home.eval(&args).await;
+    let (said, report) = (stderr(&out), serde_json::from_slice::<Value>(&out.stdout).unwrap());
+    // Only those that a night changes something for.
+    let expected: Vec<_> = AFTER_A_NIGHT.into_iter().flat_map(|name| [(name, 1, 1), (name, 0, 1)]).collect();
+    assert_eq!(rows(&report), expected, "{report:#}");
+    let (with, without) = (&report["tasks"][0]["results"][0], &report["tasks"][0]["results"][1]);
+    assert_eq!(with["switches"], json!({"checks": false, "memory": true, "dreaming": true}));
+    assert_eq!((&with["runs"][0]["dreamt"], &without["runs"][0]["dreamt"]), (&json!(1), &json!(0)));
+    let nights: u32 = specs().unwrap().iter().map(|spec| spec.nights).sum();
+    let most = 6 * 30 + nights * 6;
+    let sentence = format!(
+        "It sends at most {most} requests to language models, which is 30 for each run and 6 for each of {nights} nights, \
+         and stops when they are used up."
+    );
+    assert!(said.contains(&sentence), "{said}");
+    let used = home.server.requests().len();
+    assert_eq!(report["requests"], json!({"used": used, "most": most}));
+    assert!(used <= 6 + nights as usize * 6, "{used}");
+}
+
+#[tokio::test]
+async fn nobody_dreams_unless_asked_to_or_without_memory() {
+    let home = Home::new(dreamy).await;
+    let args = ["--task", "likes_paper", "--repeat", "1", "--checks", "off"];
+    let report = home.json(&args).await;
+    assert_eq!(
+        (home.server.requests().len(), &report["tasks"][0]["results"][0]["switches"]["dreaming"]),
+        (1, &Value::Null)
+    );
+    home.json(&[&args[..], &["--memory", "off", "--dreaming", "on"]].concat()).await;
+    assert_eq!(home.server.requests().len(), 2);
+    // As many as the configuration has for a night.
+    home.configure(&home.server.url(), "[app.evolution]\ndream_requests = 1\n");
+    let out = home.eval(&[&args[..], &["--dreaming", "on"]].concat()).await;
+    assert!(stderr(&out).contains("and 1 for each of 1 night,"), "{}", stderr(&out));
+    assert_eq!(home.server.requests().len(), 4);
 }
 
 #[tokio::test]

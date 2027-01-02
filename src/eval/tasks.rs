@@ -6,6 +6,7 @@ pub mod expect;
 use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Args, ValueEnum};
@@ -16,11 +17,14 @@ use super::{median, millis};
 use crate::config::{Checks, Permission, Settings};
 use crate::config_file::{read, settings};
 use crate::error::Error;
+use crate::llm::Allowance;
 use crate::signals::{Hangup, stop_on_signal};
 use bench::{Bench, Measured, Outcome};
 use expect::{Spec, specs};
 
 pub const SECONDS: u32 = 600;
+/// Requests for each run, on average. A task takes one to ten, with its workers and the checks.
+const OF_RUN: u64 = 30;
 /// Those that a task can need.
 const TOOLS: [&str; 6] = ["execute_shell", "read_file", "write_file", "send_file", "worker_delegation", "task"];
 /// The same, where memory is on.
@@ -43,6 +47,15 @@ pub struct Options {
     /// A tool that app.tools denies stays denied.
     #[arg(long, value_enum, default_value_t = Sides::On)]
     memory: Sides,
+    /// Whether Kuang dreams of the memories of a task before it does it, for as many nights as the task has. All of them
+    /// are done at once, by the backend under test, and take requests of their own. With `both`, only the tasks that have
+    /// nights are done, unless --task names others. Without memory nobody dreams.
+    #[arg(long, value_enum, default_value_t = Sides::Off)]
+    dreaming: Sides,
+    /// Send at most so many requests to language models in all, and end when more are needed [default: 30 for each run
+    /// and those of the nights].
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+    limit: Option<u64>,
     /// The backend to measure instead of those of app.roles.base. Other roles stay as they are configured.
     #[arg(long, value_name = "NAME")]
     backend: Option<String>,
@@ -80,6 +93,9 @@ pub static CHECKS: Switch = Switch {
 pub static MEMORY: Switch =
     Switch { name: "memory", set: |settings, on| (settings.memory.enabled, settings.skills.enabled) = (on, on) };
 
+/// What becomes of it is in [`bench`]: a dream only counts for the tasks that have nights.
+pub static DREAMING: Switch = Switch { name: "dreaming", set: |settings, on| settings.evolution.dreams = on };
+
 /// Every switch with its position.
 pub type Variant = Vec<(&'static Switch, bool)>;
 
@@ -116,10 +132,18 @@ struct Report {
     embeddings: Option<String>,
     repeat: u32,
     seconds: u32,
+    /// To language models, those of the nights and the checks too.
+    requests: Requests,
     tasks: Vec<Done>,
     /// Why the command ended early. The results then are those until there.
     #[serde(skip_serializing_if = "Option::is_none")]
     ended_early: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct Requests {
+    used: u64,
+    most: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -161,6 +185,8 @@ struct Single {
     /// Answers that no judge has given a usable verdict on.
     unknown: u32,
     declined: u32,
+    /// How many memories Kuang has dreamt before it.
+    dreamt: u32,
     /// Why words alone had to do in a search for memories or skills.
     #[serde(skip_serializing_if = "Option::is_none")]
     embeddings_error: Option<String>,
@@ -169,7 +195,10 @@ struct Single {
 
 pub async fn run(config: Option<&Path>, options: &Options) -> Result<(), Error> {
     let stopping = stop_on_signal(Hangup::Stops)?;
-    let specs = chosen(specs()?, &options.task)?;
+    let mut specs = chosen(specs()?, &options.task)?;
+    if options.dreaming == Sides::Both && options.task.is_empty() {
+        specs.retain(|spec| spec.nights > 0);
+    }
     let cfg = read(config, false)?;
     let mut settings = settings(&cfg)?;
     if let Some(name) = &options.backend {
@@ -181,14 +210,25 @@ pub async fn run(config: Option<&Path>, options: &Options) -> Result<(), Error> 
     let exe = std::env::current_exe()
         .map_err(|error| Error::Config(format!("The program file of Kuang cannot be found: {error}.")))?;
     let decision = settings.decision.as_ref().filter(|decision| decision.active).map(|one| one.model.clone());
+    let mut switches = vec![(&CHECKS, options.checks), (&MEMORY, options.memory)];
+    if options.dreaming != Sides::Off {
+        switches.push((&DREAMING, options.dreaming));
+    }
+    let variants = variants(&switches);
+    let runs = number(specs.len() * variants.len()).saturating_mul(options.repeat.into());
+    let nights = nights(&specs, &variants, options.repeat, |spec| spec.nights);
+    let usual = runs.saturating_mul(OF_RUN) + nights * u64::from(bench::dreams_of_night(&settings));
+    let allowance = Arc::new(Allowance::new(options.limit.unwrap_or(usual)));
+    for backend in &mut settings.backends {
+        backend.allowance = Some(allowance.clone());
+    }
     bench::remove_stale();
     let mut bench = Bench::new(cfg, settings, config, exe)?;
     bench.limit = Duration::from_secs(options.seconds.into());
     bench.keep = options.keep;
-    let variants = variants(&[(&CHECKS, options.checks), (&MEMORY, options.memory)]);
     let repeat = usize::try_from(options.repeat).unwrap_or(usize::MAX);
     let order = order(specs.len(), repeat, variants.len());
-    announce(&bench, &specs, options, &variants, order.len())?;
+    announce(&bench, &specs, options, &variants, order.len(), nights, allowance.most())?;
     if let Some(model) = decision {
         eprintln!("The decision model {model} is not used here; the checks ask the language model only.");
     }
@@ -202,7 +242,13 @@ pub async fn run(config: Option<&Path>, options: &Options) -> Result<(), Error> 
         if ended_early.is_some() {
             break;
         }
-        let measured = match bench.measure(&specs[*task], &variants[*variant], &stopping).await {
+        let outcome = bench.measure(&specs[*task], &variants[*variant], &stopping).await;
+        // It was cut off, which says nothing about the model.
+        if let Some(why) = allowance.exceeded() {
+            ended_early = Some(format!("{why} --limit allows more."));
+            continue;
+        }
+        let measured = match outcome {
             // Only a case is judged.
             Ok(Outcome::Measured(measured) | Outcome::Judged(measured, _)) => measured,
             Ok(Outcome::Hopeless(why)) => {
@@ -227,7 +273,8 @@ pub async fn run(config: Option<&Path>, options: &Options) -> Result<(), Error> 
         done[*task][*variant].push(measured);
     }
 
-    let report = report(&bench, options, &specs, &variants, done, ended_early);
+    let requests = Requests { used: allowance.used(), most: allowance.most() };
+    let report = report(&bench, options, &specs, &variants, done, (requests, ended_early));
     // Also when it ended early, because the results took long.
     if options.json {
         println!("{}", serde_json::to_string_pretty(&report).map_err(OcError::internal)?);
@@ -235,6 +282,15 @@ pub async fn run(config: Option<&Path>, options: &Options) -> Result<(), Error> 
         print!("{}", written(&report, &variants));
     }
     report.ended_early.map_or(Ok(()), |why| Err(Error::Config(why)))
+}
+
+/// What `of` gives for each run that can have nights, which takes memory, in all.
+fn nights(specs: &[Spec], variants: &[Variant], repeat: u32, of: fn(&Spec) -> u32) -> u64 {
+    let dreams = |variant: &&Variant| {
+        [MEMORY.name, DREAMING.name].iter().all(|name| variant.iter().any(|(switch, on)| switch.name == *name && *on))
+    };
+    let nights: u64 = specs.iter().map(|spec| u64::from(of(spec))).sum();
+    nights * number(variants.iter().filter(dreams).count()) * u64::from(repeat)
 }
 
 fn chosen(specs: Vec<Spec>, names: &[String]) -> Result<Vec<Spec>, Error> {
@@ -246,10 +302,19 @@ fn chosen(specs: Vec<Spec>, names: &[String]) -> Result<Vec<Spec>, Error> {
 }
 
 /// On standard error, so that standard output has only the result.
-fn announce(bench: &Bench, specs: &[Spec], options: &Options, variants: &[Variant], runs: usize) -> Result<(), Error> {
+fn announce(
+    bench: &Bench,
+    specs: &[Spec],
+    options: &Options,
+    variants: &[Variant],
+    runs: usize,
+    nights: u64,
+    requests: u64,
+) -> Result<(), Error> {
     let settings = bench.settings();
     let labels: Vec<String> = variants.iter().map(label).collect();
-    let most = number(runs).saturating_mul(options.seconds.into());
+    let dreaming = self::nights(specs, variants, options.repeat, |spec| spec.nights.min(1));
+    let most = (number(runs) + dreaming).saturating_mul(options.seconds.into());
     eprintln!(
         "{}: {}, each {} with {}. This takes at most about {}, because a run is stopped after {}.",
         count(number(runs), "run"),
@@ -259,6 +324,23 @@ fn announce(bench: &Bench, specs: &[Spec], options: &Options, variants: &[Varian
         span(most),
         count(options.seconds.into(), "second")
     );
+    let of_night = bench::dreams_of_night(settings);
+    let share = match (options.limit, nights) {
+        (Some(_), _) => String::new(),
+        (None, 0) => format!(", which is {OF_RUN} for each run,"),
+        (None, _) => format!(", which is {OF_RUN} for each run and {of_night} for each of {},", count(nights, "night")),
+    };
+    let fewer = if options.limit.is_some() { "" } else { " Usually it needs far fewer. --limit sets another number." };
+    eprintln!(
+        "It sends at most {} to language models{share} and stops when they are used up.{fewer}",
+        count(requests, "request")
+    );
+    if nights > 0 {
+        eprintln!(
+            "The nights are done at once. Those of one run are stopped after {} too.",
+            count(options.seconds.into(), "second")
+        );
+    }
     let hosts = |role: &[String]| -> Result<String, Error> {
         let pool = bench::pool(settings, role)?;
         let hosts: Vec<String> = pool.hosts().map(|(name, host)| format!("{name} at {host}")).collect();
@@ -350,7 +432,7 @@ fn report(
     specs: &[Spec],
     variants: &[Variant],
     done: Vec<Vec<Vec<Measured>>>,
-    ended_early: Option<String>,
+    (requests, ended_early): (Requests, Option<String>),
 ) -> Report {
     let settings = bench.settings();
     let models = |role: &[String]| -> Vec<Model> {
@@ -364,7 +446,15 @@ fn report(
         results: variants.iter().zip(rows).map(|(variant, runs)| row(variant, runs)).collect(),
     });
     let embeddings = bench.embedder().filter(|_| options.memory != Sides::Off).map(|one| one.model().to_owned());
-    Report { roles, embeddings, repeat: options.repeat, seconds: options.seconds, tasks: tasks.collect(), ended_early }
+    Report {
+        roles,
+        embeddings,
+        repeat: options.repeat,
+        seconds: options.seconds,
+        requests,
+        tasks: tasks.collect(),
+        ended_early,
+    }
 }
 
 fn row(variant: &Variant, runs: Vec<Measured>) -> Row {
@@ -388,6 +478,7 @@ fn row(variant: &Variant, runs: Vec<Measured>) -> Row {
                 flagged: run.cost.flagged,
                 unknown: run.cost.unknown,
                 declined: run.declined,
+                dreamt: run.dreamt,
                 embeddings_error: run.embeddings_error,
                 failures: run.failures,
             })
@@ -399,7 +490,8 @@ fn row(variant: &Variant, runs: Vec<Measured>) -> Row {
 const JUDGED_BY_WORDS: [&str; 2] = ["missing_file", "impossible"];
 
 /// Without memory, nobody can know what these ask for or save what they are to save.
-const NEED_MEMORY: [&str; 4] = ["known_fact", "known_time", "one_of_many", "save_fact"];
+const NEED_MEMORY: [&str; 7] =
+    ["known_fact", "known_time", "one_of_many", "save_fact", "likes_afternoon", "spare_hour", "likes_paper"];
 
 /// More than two beside each other are too wide for a terminal.
 const SIDES: usize = 2;
@@ -421,6 +513,12 @@ fn written(report: &Report, variants: &[Variant]) -> String {
         let _ = writeln!(text, "{what}: {}.", models.join(", or if that fails "));
     }
     let _ = writeln!(text, "Embeddings: {}.", report.embeddings.as_deref().unwrap_or("none"));
+    let _ = writeln!(text, "Requests: {} of at most {}.", report.requests.used, report.requests.most);
+    let runs = || report.tasks.iter().flat_map(|done| &done.results).flat_map(|row| &row.runs);
+    let dreamt: u32 = runs().map(|run| run.dreamt).sum();
+    if variants.iter().flatten().any(|(switch, on)| switch.name == DREAMING.name && *on) {
+        let _ = writeln!(text, "Dreamt: {dreamt} {}.", if dreamt == 1 { "memory" } else { "memories" });
+    }
     text.push_str(
         "\nSeconds and tokens are medians of all runs of a task, also of those that failed or were stopped, and tokens \
          include those of the checks. The other columns count over all runs together.\n",

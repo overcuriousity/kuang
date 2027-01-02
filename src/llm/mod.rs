@@ -9,7 +9,7 @@ mod types;
 
 pub use anthropic::Anthropic;
 pub use decision::{Asked, DecisionClient, DecisionQuestion};
-pub use http::Timeouts;
+pub use http::{Allowance, Timeouts};
 pub use object::object_in;
 pub use openai::OpenAi;
 pub use pool::{NamedBackend, Pool, PoolError, Progress};

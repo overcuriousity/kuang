@@ -1,6 +1,7 @@
 //! What every backend shares: the connection, refusals, the event stream and the sentences for the user.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use oc_kit::config::Secret;
@@ -33,6 +34,46 @@ const REFUSED_IMAGE: &str = "this model server has refused it";
 const PROBE: Duration = Duration::from_secs(2);
 const ERROR_BODY_BYTES: usize = 64 * 1024;
 const ERROR_MESSAGE_CHARS: usize = 200;
+
+/// How many requests may be sent in all. Every backend that has the same one shares it.
+#[derive(Debug)]
+pub struct Allowance {
+    most: u64,
+    used: AtomicU64,
+    was_exceeded: AtomicBool,
+}
+
+impl Allowance {
+    pub fn new(most: u64) -> Self {
+        Self { most, used: AtomicU64::new(0), was_exceeded: AtomicBool::new(false) }
+    }
+
+    pub fn most(&self) -> u64 {
+        self.most
+    }
+
+    pub fn used(&self) -> u64 {
+        self.used.load(Ordering::Relaxed)
+    }
+
+    /// Why there are no more, once one was wanted that was not allowed.
+    pub fn exceeded(&self) -> Option<String> {
+        self.was_exceeded.load(Ordering::Relaxed).then(|| self.sentence())
+    }
+
+    fn sentence(&self) -> String {
+        format!("All {} requests are used up.", self.most)
+    }
+
+    fn take(&self) -> Result<(), LlmError> {
+        let next = |used: u64| (used < self.most).then_some(used + 1);
+        if self.used.try_update(Ordering::Relaxed, Ordering::Relaxed, next).is_ok() {
+            return Ok(());
+        }
+        self.was_exceeded.store(true, Ordering::Relaxed);
+        Err(LlmError::BadResponse(self.sentence()))
+    }
+}
 
 #[derive(Clone, Copy)]
 pub struct Timeouts {
@@ -69,6 +110,7 @@ pub(crate) struct Http {
     refuses_schemas: AtomicBool,
     logs_reasons: bool,
     logs_refusals: bool,
+    allowance: Option<Arc<Allowance>>,
 }
 
 impl Http {
@@ -107,6 +149,7 @@ impl Http {
             refuses_schemas: AtomicBool::new(false),
             logs_reasons: true,
             logs_refusals: true,
+            allowance: None,
         })
     }
 
@@ -118,6 +161,10 @@ impl Http {
     /// The caller logs what fails, because it knows whether that is new.
     pub(crate) fn silent(self) -> Self {
         Self { logs_refusals: false, ..self }
+    }
+
+    pub(super) fn within(self, allowance: Option<Arc<Allowance>>) -> Self {
+        Self { allowance, ..self }
     }
 
     /// The host and port, as a person would name the server.
@@ -147,6 +194,9 @@ impl Http {
 
     /// An error comes with the status, if there was an answer.
     async fn post_with_status(&self, body: &Value) -> Result<Reading, (LlmError, Option<StatusCode>)> {
+        if let Some(allowance) = &self.allowance {
+            allowance.take().map_err(|error| (error, None))?;
+        }
         self.send(self.client.post(self.url.clone()).json(body)).await
     }
 

@@ -19,7 +19,7 @@ use crate::config::{APP, Settings, secrets};
 use crate::config_file::{read, settings};
 use crate::db::{self, Use};
 use crate::error::Error;
-use crate::llm::{DecisionClient, LlmError, NamedBackend, Pool, PoolError};
+use crate::llm::{Allowance, DecisionClient, LlmError, NamedBackend, Pool, PoolError};
 use crate::store::{CheckAnswer, Judged, Question, Store};
 use crate::tools::redact::Redactor;
 
@@ -39,6 +39,8 @@ const REACHED: usize = 10;
 const NOT_METS: usize = 5;
 /// How many of these have to be marked by the owner.
 const REACHED_OWN: usize = 5;
+/// So many requests to language models are allowed for each example, because one can be refused or come too early.
+const REPEATED: u64 = 2;
 /// After so many failures in a row a judge will not answer the others either.
 const FAILURES: usize = 3;
 
@@ -51,7 +53,7 @@ pub struct Options {
     #[arg(long, value_parser = PossibleValuesParser::new(Topic::all().map(Topic::as_str))
         .try_map(|name| name.parse::<Topic>()))]
     question: Option<Topic>,
-    /// At most this many examples of each question, those that you have marked first.
+    /// At most this many examples of each question, those that you have marked first. Each takes a request to each judge.
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
     limit: Option<u32>,
     /// Print the result as JSON.
@@ -365,7 +367,7 @@ pub async fn run(config: Option<&Path>, options: &Options) -> Result<(), Error> 
         )));
     }
     let cfg = read(config, false)?;
-    let settings = settings(&cfg)?;
+    let mut settings = settings(&cfg)?;
     let (language, decision) = wanted(options, &settings)?;
     let pool = db::open_as_it_is(&data, Use::Read).await?;
     // `app.owner` names one account, so there is one owner. Without that account, only the examples of Kuang are asked.
@@ -374,6 +376,10 @@ pub async fn run(config: Option<&Path>, options: &Options) -> Result<(), Error> 
     let wordings = Wordings::load(&data)?;
     let examples = examples(&store, owner, &wordings, options).await?;
     let redactor = Redactor::new(secrets(&cfg, &settings));
+    let allowance = Arc::new(Allowance::new(REPEATED * u64::try_from(examples.len()).unwrap_or(u64::MAX / REPEATED)));
+    for backend in &mut settings.backends {
+        backend.allowance = Some(allowance.clone());
+    }
     let judges = Judges::new(&data, &settings, store.clone(), redactor.clone())?;
     let roles = &settings.roles;
     let (judging, remembering) = if language {
@@ -389,7 +395,7 @@ pub async fn run(config: Option<&Path>, options: &Options) -> Result<(), Error> 
     // As the server asks them.
     let decider = |matter: Matter| if is_asked_in_chats(matter) { &in_chats } else { &in_background };
 
-    announce(&examples, &judging, &remembering, &judges, &settings, decision);
+    announce(&examples, &judging, &remembering, &judges, &settings, (allowance.most(), decision));
     if owner.is_none() {
         eprintln!(
             "There is no account with the name {} from app.owner, so only the examples of Kuang are asked.",
@@ -420,7 +426,11 @@ pub async fn run(config: Option<&Path>, options: &Options) -> Result<(), Error> 
     });
     let mut answered: BTreeMap<String, usize> = BTreeMap::new();
     let mut by_language = Asking::new("language", async |example: &Example| {
-        let failed = |failure: PoolError| (failure.to_string(), failure.error);
+        // No other one will get an answer then either.
+        let failed = |failure: PoolError| match allowance.exceeded() {
+            Some(why) => (why, LlmError::Unreachable),
+            None => (failure.to_string(), failure.error),
+        };
         let (answer, backend) = match &example.case {
             Case::Check(question, evidence) => {
                 let asked = judges.ask_language_alone(evidence, *question, &judging).await;
@@ -585,7 +595,7 @@ fn announce(
     remembering: &Pool,
     judges: &Judges,
     settings: &Settings,
-    decision: bool,
+    (most, decision): (u64, bool),
 ) {
     let count = examples.len();
     let own = examples.iter().filter(|example| example.own).count();
@@ -601,11 +611,16 @@ fn announce(
     } else {
         vec![(count - background, judging), (background, remembering)]
     };
+    let mut asks_language = false;
     for (count, hosts) in parts.into_iter().filter(|(count, hosts)| *count > 0 && !hosts.is_empty()) {
-        eprintln!("Language model: at least {count} requests to {hosts}.");
+        eprintln!("Language model: {count} requests to {hosts}.");
+        asks_language = true;
+    }
+    if asks_language {
+        eprintln!("That can become at most {most}, if some have to be made again. --limit asks about fewer examples.");
     }
     if let (Some(host), Some(settings), true) = (judges.decision_host(), &settings.decision, decision) {
-        eprintln!("Decision model: at least {count} requests to {} at {host}.", settings.model);
+        eprintln!("Decision model: at most {count} requests to {} at {host}.", settings.model);
     }
 }
 

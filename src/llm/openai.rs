@@ -26,7 +26,8 @@ impl OpenAi {
     pub fn with_timeouts(backend: &BackendConfig, timeouts: Timeouts) -> Result<Self, Error> {
         let server = format!("the backend {}", backend.name);
         let url = endpoint(&server, backend.base_url.clone(), &["chat", "completions"])?;
-        let http = Http::new(&server, backend.api_key.as_ref(), url, HeaderMap::new(), bearer, timeouts)?;
+        let http = Http::new(&server, backend.api_key.as_ref(), url, HeaderMap::new(), bearer, timeouts)?
+            .within(backend.allowance.clone());
         Ok(Self { http, model: backend.model.clone(), reasoning: backend.reasoning, images: backend.images })
     }
 
@@ -347,6 +348,7 @@ mod tests {
             max_tokens: 4096,
             reasoning: false,
             images: false,
+            allowance: None,
         };
         let (idle, total) = (Duration::from_millis(50), Duration::from_millis(400));
         let client = OpenAi::with_timeouts(&backend, Timeouts { connect: total, idle, total }).unwrap();

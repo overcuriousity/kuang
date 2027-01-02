@@ -89,6 +89,7 @@ impl Cases {
             messages: vec![redactor.clean_hidden(&was.aim)],
             files: read,
             memories: Vec::new(),
+            nights: 0,
             skills: Vec::new(),
             expect: Vec::new(),
             outside: was.outside,

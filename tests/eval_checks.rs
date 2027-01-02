@@ -886,10 +886,7 @@ async fn each_question_goes_to_the_model_that_the_server_asks_and_an_inactive_de
     assert!(out.status.success(), "{}", stderr(&out));
     // The nine about answers and `planted`, and the nine that are asked in the background.
     assert_eq!((home.language.requests().len(), memory.requests().len()), (10, 9));
-    assert!(
-        stderr(&out).contains("at least 10 requests to local at ")
-            && stderr(&out).contains("at least 9 requests to memory at ")
-    );
+    assert!(stderr(&out).contains("10 requests to local at ") && stderr(&out).contains("9 requests to memory at "));
     assert_eq!(home.decision.requests().len(), 19);
 }
 
@@ -907,10 +904,10 @@ async fn it_says_beforehand_how_many_requests_go_where_and_prints_a_table() {
                 are wrong than measured here.\n";
     assert!(table.contains(half), "{table}");
     assert!(
-        said.contains(&format!("Language model: at least 30 requests to local at {}.\n", host(home.language.url())))
+        said.contains(&format!("Language model: 30 requests to local at {}.\nThat can become at most 60, if some have to be made again. --limit asks about fewer examples.\n", host(home.language.url())))
     );
     assert!(
-        said.contains(&format!("Decision model: at least 30 requests to kev-4b at {}.\n", host(home.decision.url())))
+        said.contains(&format!("Decision model: at most 30 requests to kev-4b at {}.\n", host(home.decision.url())))
     );
     let rows: Vec<Vec<&str>> = table.lines().map(|line| line.split_whitespace().collect()).collect();
     assert_eq!(rows[1][..9], ["claimed_task", "language", "30", "0", "15", "15", "0", "-", "0"]);
@@ -1381,4 +1378,15 @@ async fn it_reads_a_database_that_no_server_uses() {
     let report = home.json(&["--judge", "decision", "--limit", "1"]).await;
     assert_eq!(report["results"].as_array().unwrap().len(), 19);
     assert_eq!(std::fs::read(&file).unwrap(), before);
+}
+
+#[tokio::test]
+async fn no_more_requests_are_sent_than_it_has_said() {
+    let home = Home::new().await;
+    home.language.follow(|_| (Duration::ZERO, Reply::Status(429, "0".into())));
+    let out = home.eval(&["--judge", "language", "--question", "claimed_task", "--limit", "1"]).await;
+    let said = stderr(&out);
+    assert!(said.contains("That can become at most 2, if some have to be made again."), "{said}");
+    assert!(said.contains("All 2 requests are used up."), "{said}");
+    assert_eq!((out.status.code(), home.language.requests().len()), (Some(1), 2));
 }

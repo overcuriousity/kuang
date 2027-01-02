@@ -61,6 +61,7 @@ pub fn settings() -> Settings {
         max_tokens: 4096,
         reasoning: false,
         images: false,
+        allowance: None,
     });
     s.roles.base.push("local".into());
     (s.memory.harvest, s.memory.merge, s.skills.draft) = (false, false, false);

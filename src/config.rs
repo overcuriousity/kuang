@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use ipnet::IpNet;
 use oc_kit::config::{OcConfig, Secret};
@@ -13,6 +14,7 @@ use crate::dream::PhaseName;
 use crate::error::Error;
 use crate::evolution::night::Window;
 use crate::evolution::rules::MOST_DREAM_REQUESTS;
+use crate::llm::Allowance;
 use crate::tools::defs::{RECALL, SEND_FILE, TOOL_NAMES};
 
 /// Also the API token prefix.
@@ -97,6 +99,9 @@ pub struct BackendConfig {
     /// Whether its model sees images.
     #[serde(default)]
     pub images: bool,
+    /// Of `kuang eval`, which says beforehand how many requests it sends at most.
+    #[serde(skip)]
+    pub allowance: Option<Arc<Allowance>>,
 }
 
 fn base_url<'de, D: Deserializer<'de>>(from: D) -> Result<Option<Url>, D::Error> {
@@ -1075,6 +1080,7 @@ mod tests {
             max_tokens: default_max_tokens(),
             reasoning: false,
             images: false,
+            allowance: None,
         };
         let settings = Settings {
             backends: vec![backend("a", Some(" key-a\n")), backend("b", None), backend("c", Some("  "))],
