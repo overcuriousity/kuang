@@ -13,7 +13,7 @@ publish = false
 oc-kit = { git = "https://github.com/overcuriousity/overcuriousity-dev-manifest", tag = "v2026.12.2" }
 askama = "0.16"
 axum = "0.8"
-base64 = "0.22"
+base64 = "0.23"
 clap = { version = "4", features = ["derive"] }
 close_fds = "0.3"
 encoding_rs = "0.8"
