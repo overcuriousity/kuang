@@ -1889,7 +1889,7 @@ fn logging() -> (Log, tracing::subscriber::DefaultGuard) {
         .with_env_filter(EnvFilter::new(log_filter(None)))
         .with_writer(move || written.clone())
         .finish();
-    (log, tracing::subscriber::set_default(subscriber))
+    (log, support::log_to(subscriber))
 }
 
 #[tokio::test]

@@ -801,8 +801,8 @@ const REFUSED: [(&str, &str); 19] = [
     (NO_RUNS_OF_DRAFT, "drafts"),
 ];
 
-/// The first moment of each thing that is saved, which is what chance meets least.
-const SAVED: [&str; 14] = [
+/// The first moment of each thing that is saved, and of a chat after a harvest, which is what chance meets least.
+const SAVED: [&str; 15] = [
     "SELECT COUNT(*) >= 1 FROM changes WHERE by = 'update'",
     "SELECT COUNT(*) >= 1 FROM skill_versions WHERE state = 'rejected'",
     "SELECT COUNT(*) >= 2 FROM tasks",
@@ -812,6 +812,7 @@ const SAVED: [&str; 14] = [
     VERSION_OF_CHAT,
     "SELECT COUNT(*) >= 1 FROM memories WHERE outside",
     HARVESTED,
+    "SELECT EXISTS (SELECT 1 FROM harvests) AND EXISTS (SELECT 1 FROM runs WHERE status <> 'done')",
     "SELECT COUNT(*) >= 1 FROM harvests WHERE chars_read IS NOT NULL",
     "SELECT COUNT(*) >= 1 FROM changes WHERE what = 'merged'",
     "SELECT COUNT(*) >= 2 FROM changes WHERE what = 'merged'",
