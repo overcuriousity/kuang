@@ -1,13 +1,8 @@
 -- How many dreams of a night have failed in a row, for whatever reason.
 ALTER TABLE dream_nights ADD COLUMN failed INTEGER NOT NULL DEFAULT 0;
--- The run of another conversation that has proved a memory together with `run_id`: one answer of a judge can be wrong.
+-- The later run that has proved a memory together with `run_id`: one answer of a judge can be wrong.
 ALTER TABLE dreamt ADD COLUMN other_run_id INTEGER REFERENCES runs(id);
 CREATE INDEX dreamt_proved_too ON dreamt(other_run_id) WHERE other_run_id IS NOT NULL;
-DROP VIEW good_uses;
-CREATE VIEW good_uses AS
-  SELECT e.item AS memory, r.id AS run_id, r.thread_id, r.ended_at FROM known_effects e CROSS JOIN runs r ON r.id = e.run_id
-  WHERE e.kind = 'memory' AND e.relied AND NOT e.misled AND e.verdict = 'met' AND r.ended_at IS NOT NULL
-    AND NOT EXISTS (SELECT 1 FROM unlearned_runs WHERE run_id = r.id);
 -- By the merge itself, because the last change of its text can undo something else. An undoing can be undone too, so it is
 -- after an odd number of them that the merge is.
 DROP VIEW unmerged;

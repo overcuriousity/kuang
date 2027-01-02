@@ -19,8 +19,11 @@ use crate::engine::prompt::zoned;
 use crate::error::Error;
 use crate::evolution::odds::Counts;
 use crate::evolution::rules::{
-    Act, DREAM_OPEN, DREAM_UNUSABLE, DREAM_UNUSED, Weakest, dream_mean, is_unusable, weakest,
+    Act, DREAM_APART, DREAM_OPEN, DREAM_UNUSABLE, DREAM_UNUSED, Weakest, dream_mean, is_unusable, weakest,
 };
+
+/// In seconds.
+const APART: i64 = DREAM_APART * 3600;
 
 /// So long after a run what the owner writes next can still change how it went.
 const SETTLES: Duration = Duration::DAY;
@@ -54,8 +57,8 @@ impl Store {
     /// Notes of what dreams have written whether it was of use, once for each, as soon as that is known. False if nothing new
     /// is known.
     ///
-    /// A memory was of use if runs of two conversations relied on it and went well: a judge can be wrong about one. It was of
-    /// none if it was taken out of use, or if nothing good has used it for so many days; then it is retired too. A prediction
+    /// A memory was of use if two runs that ended at least `DREAM_APART` hours apart relied on it and went well: a judge can
+    /// be wrong about one, and about the next one for the same reason. It was of none if it was taken out of use, or if nothing good has used it for so many days; then it is retired too. A prediction
     /// was of use if it is kept.
     ///
     /// Two things can still change that: one that was of no use can turn out to be, if the owner has brought it back, and it
@@ -84,27 +87,29 @@ impl Store {
         judged += open_again_too.execute(&mut *tx).await?.rows_affected();
         let used = sqlx::query!(
             "UPDATE dreamt INDEXED BY dreamt_open SET judged_at = ?1, useful = 1, run_id = (
-               SELECT run_id FROM (SELECT MIN(thread_id), run_id FROM good_uses WHERE memory = dreamt.item AND julianday(ended_at) <= julianday(?2))),
+               SELECT run_id FROM (SELECT MIN(unixepoch(ended_at)), run_id FROM good_uses WHERE memory = dreamt.item AND julianday(ended_at) <= julianday(?2))),
              other_run_id = (
-               SELECT run_id FROM (SELECT MAX(thread_id), run_id FROM good_uses WHERE memory = dreamt.item AND julianday(ended_at) <= julianday(?2)))
+               SELECT run_id FROM (SELECT MAX(unixepoch(ended_at)), run_id FROM good_uses WHERE memory = dreamt.item AND julianday(ended_at) <= julianday(?2)))
              WHERE judged_at IS NULL AND kind = 'memory'
-               AND (SELECT MIN(thread_id) <> MAX(thread_id) FROM good_uses
+               AND (SELECT MAX(unixepoch(ended_at)) - MIN(unixepoch(ended_at)) >= ?3 FROM good_uses
                     WHERE memory = dreamt.item AND julianday(ended_at) <= julianday(?2))",
             at,
-            settled
+            settled,
+            APART
         );
         judged += used.execute(&mut *tx).await?.rows_affected();
         let brought_back = sqlx::query!(
             "UPDATE dreamt INDEXED BY dreamt_useless SET judged_at = ?1, useful = 1, run_id = (
-               SELECT run_id FROM (SELECT MIN(thread_id), run_id FROM good_uses WHERE memory = dreamt.item AND julianday(ended_at) <= julianday(?2))),
+               SELECT run_id FROM (SELECT MIN(unixepoch(ended_at)), run_id FROM good_uses WHERE memory = dreamt.item AND julianday(ended_at) <= julianday(?2))),
              other_run_id = (
-               SELECT run_id FROM (SELECT MAX(thread_id), run_id FROM good_uses WHERE memory = dreamt.item AND julianday(ended_at) <= julianday(?2)))
+               SELECT run_id FROM (SELECT MAX(unixepoch(ended_at)), run_id FROM good_uses WHERE memory = dreamt.item AND julianday(ended_at) <= julianday(?2)))
              WHERE judged_at IS NOT NULL AND useful IS NOT 1 AND kind = 'memory'
                AND EXISTS (SELECT 1 FROM memories WHERE id = dreamt.item AND state = 'active')
-               AND (SELECT MIN(thread_id) <> MAX(thread_id) FROM good_uses
+               AND (SELECT MAX(unixepoch(ended_at)) - MIN(unixepoch(ended_at)) >= ?3 FROM good_uses
                     WHERE memory = dreamt.item AND julianday(ended_at) <= julianday(?2))",
             at,
-            settled
+            settled,
+            APART
         );
         judged += brought_back.execute(&mut *tx).await?.rows_affected();
         judged += judge_gone(&mut tx, at).await?;
@@ -214,7 +219,9 @@ async fn judge_gone(db: &mut SqliteConnection, at: OffsetDateTime) -> Result<u64
                SELECT contradiction FROM changes
                WHERE id = (SELECT MAX(change_id) FROM changed WHERE kind = 'memory' AND item = m.id)))
              -- It is not settled yet how that went.
-             AND (SELECT MIN(thread_id) <> MAX(thread_id) FROM good_uses WHERE memory = m.id) IS NOT 1"#
+             AND (SELECT MAX(unixepoch(ended_at)) - MIN(unixepoch(ended_at)) >= ?
+                  FROM good_uses WHERE memory = m.id) IS NOT 1"#,
+        APART
     );
     let gone = gone.fetch_all(&mut *db).await?;
     if gone.is_empty() {
@@ -240,7 +247,9 @@ async fn retire_unused(db: &mut SqliteConnection, now: OffsetDateTime, timezone:
            FROM dreamt w INDEXED BY dreamt_open CROSS JOIN memories m ON m.id = w.item
            WHERE w.judged_at IS NULL AND w.kind = 'memory' AND m.state = 'active' AND NOT m.stated
              -- That one only waits for what the owner writes next.
-             AND (SELECT MIN(thread_id) <> MAX(thread_id) FROM good_uses WHERE memory = m.id) IS NOT 1"#
+             AND (SELECT MAX(unixepoch(ended_at)) - MIN(unixepoch(ended_at)) >= ?
+                  FROM good_uses WHERE memory = m.id) IS NOT 1"#,
+        APART
     );
     let mut open = open.fetch_all(&mut *db).await?;
     open.retain(|row| row.since <= shortest);

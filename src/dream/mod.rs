@@ -257,8 +257,13 @@ impl Dreams {
         let Some(drawn) = so_far.drawn else {
             let names: Vec<PhaseName> = phases.iter().map(|registered| registered.phase.name()).collect();
             let mut recipes = store.recipes(&names, left).await?;
-            recipes.known.retain(|known| !so_far.idle.contains(&known.recipe.id));
+            let idle: Vec<_> = recipes.known.extract_if(.., |known| so_far.idle.contains(&known.recipe.id)).collect();
             if recipes.known.is_empty() && !so_far.idle.is_empty() {
+                for recipe in idle.into_iter().map(|known| known.recipe) {
+                    if self.is_once_a_night(recipe.phase) && store.dreams_by(recipe.id, night).await? > 0 {
+                        return Ok(Went::Over(store.explain_night(night, ONCE).await?));
+                    }
+                }
                 return Ok(Went::Over(so_far.why));
             }
             // What was asked before changes the draw, or a night that is done again would begin with the same ones.
@@ -282,7 +287,6 @@ impl Dreams {
             return Ok(Went::Passed);
         };
         if registered.phase.is_once_a_night() && store.dreams_by(recipe.id, night).await? > 0 {
-            store.explain_night(night, ONCE).await?;
             store.leave_idle(night, recipe.id).await?;
             return Ok(Went::Passed);
         }
@@ -297,6 +301,10 @@ impl Dreams {
             }
         };
         self.dream(night, &recipe, registered, &material, so_far.asked, now).await
+    }
+
+    fn is_once_a_night(&self, name: PhaseName) -> bool {
+        self.parts.phases.iter().any(|Registered { phase, .. }| phase.name() == name && phase.is_once_a_night())
     }
 
     async fn dream(

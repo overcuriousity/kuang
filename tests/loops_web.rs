@@ -44,7 +44,10 @@ async fn without_anything_measured_each_loop_says_what_has_to_happen_first() {
         ("skills", "It begins once a run has read a skill"),
         ("tasks", "It begins once a worker of a task is done"),
         ("judges", "rate an answer with /good or /bad"),
-        ("dreams", "It begins once an answer has relied on a dream, or none has for 28 days"),
+        (
+            "dreams",
+            "It begins once two good answers at least 12 hours apart have relied on a dream, or none has for 28 days",
+        ),
     ] {
         has(item(&page, &format!("loop-{name}")), &["Nothing measured ", first, "changed nothing yet"]);
     }

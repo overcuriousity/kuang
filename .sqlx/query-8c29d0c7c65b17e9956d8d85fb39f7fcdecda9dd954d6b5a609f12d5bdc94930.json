@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE dreamt INDEXED BY dreamt_useless SET judged_at = ?1, useful = 1, run_id = (\n               SELECT run_id FROM (SELECT MIN(unixepoch(ended_at)), run_id FROM good_uses WHERE memory = dreamt.item AND julianday(ended_at) <= julianday(?2))),\n             other_run_id = (\n               SELECT run_id FROM (SELECT MAX(unixepoch(ended_at)), run_id FROM good_uses WHERE memory = dreamt.item AND julianday(ended_at) <= julianday(?2)))\n             WHERE judged_at IS NOT NULL AND useful IS NOT 1 AND kind = 'memory'\n               AND EXISTS (SELECT 1 FROM memories WHERE id = dreamt.item AND state = 'active')\n               AND (SELECT MAX(unixepoch(ended_at)) - MIN(unixepoch(ended_at)) >= ?3 FROM good_uses\n                    WHERE memory = dreamt.item AND julianday(ended_at) <= julianday(?2))",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "8c29d0c7c65b17e9956d8d85fb39f7fcdecda9dd954d6b5a609f12d5bdc94930"
+}

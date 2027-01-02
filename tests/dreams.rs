@@ -690,6 +690,35 @@ async fn failed_dreams_with_others_between_them_do_not_end_a_night() {
 async fn each_way_to_predict_is_asked_once_in_a_night() {
     let server = ModelServer::start().await;
     server.follow(|_| (std::time::Duration::ZERO, Reply::Text(r#"{"predictions": []}"#.into())));
+    let b = predicting(&server).await;
+    b.night(NOW).await;
+    assert_eq!(server.requests().len(), 3);
+    assert_eq!(b.numbers("SELECT DISTINCT recipe_id FROM dreams ORDER BY recipe_id").await, [7, 8, 9]);
+    b.job().next(NOW).await.unwrap();
+    assert_eq!(server.requests().len(), 3);
+    let why = b.texts("SELECT COALESCE(why, '') FROM dream_nights").await;
+    assert!(why[0].ends_with(ONE_PREDICTION_A_NIGHT) && why[0].matches(ONE_PREDICTION_A_NIGHT).count() == 1, "{why:?}");
+}
+
+#[tokio::test]
+async fn a_night_that_has_used_all_its_requests_does_not_say_that_predictions_had_to_wait() {
+    for requests in 1..=3 {
+        let server = ModelServer::start().await;
+        server.follow(|_| (std::time::Duration::ZERO, Reply::Text(r#"{"predictions": []}"#.into())));
+        let mut b = predicting(&server).await;
+        b.requests = requests;
+        b.night(NOW).await;
+        assert_eq!(server.requests().len(), requests as usize);
+        let why = b.texts("SELECT COALESCE(why, '') FROM dream_nights").await;
+        assert!(!why[0].contains(ONE_PREDICTION_A_NIGHT), "{requests}: {why:?}");
+    }
+}
+
+const ONE_PREDICTION_A_NIGHT: &str =
+    "More predictions can come in the next night, because nothing that they are made from changes before.";
+
+/// With messages to count, and too few memories for anything else.
+async fn predicting(server: &ModelServer) -> Bench {
     let mut b = dreaming(server.url(), &without_vectors()[..5]).await;
     let user = support::add_user(&b.t.pool, "ada").await;
     (b.predicts, b.phases) = (true, PHASES.to_vec());
@@ -709,11 +738,7 @@ async fn each_way_to_predict_is_asked_once_in_a_night() {
             sqlx::query(sql).bind(user).bind(NOW - DAY * day).execute(&b.t.pool).await.unwrap();
         }
     }
-    b.night(NOW).await;
-    assert_eq!(server.requests().len(), 3);
-    assert_eq!(b.numbers("SELECT DISTINCT recipe_id FROM dreams ORDER BY recipe_id").await, [7, 8, 9]);
-    b.job().next(NOW).await.unwrap();
-    assert_eq!(server.requests().len(), 3);
+    b
 }
 
 #[tokio::test]

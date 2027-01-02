@@ -316,6 +316,10 @@ pub const DREAM_UNUSABLE: u32 = 10;
 /// that is broken soon does (`tests/loop_dreams.rs`).
 pub const DREAM_UNUSABLE_BY_CHANCE: f64 = 0.002;
 
+/// Two good answers prove a dream if they ended so many hours apart. They can be of one conversation, because with a messenger
+/// there is only one.
+pub const DREAM_APART: i64 = 12;
+
 /// After so many days without use, a memory that was dreamt is retired.
 pub const DREAM_UNUSED: u32 = 28;
 

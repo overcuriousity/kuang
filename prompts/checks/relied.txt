@@ -1,6 +1,6 @@
-Would the answer say something else if the assistant had not had the item? The item is a note about the user that the assistant had before it when it answered.
+Does the answer use something that only the item tells? The item is a note about the user that the assistant had before it when it answered. What the assistant did counts like what it said, such as the time of a task that it has made.
 
-Answer yes if the answer tells, proposes or leaves out something, and only the note explains why.
+Answer yes if the answer tells, proposes, does or leaves out something, and only the note explains why.
 
 Answer no if
 - nothing of the note shows in the answer, also if both are about the same subject

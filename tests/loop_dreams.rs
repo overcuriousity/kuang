@@ -140,9 +140,10 @@ impl Bench {
         self.used_in(1, memory, at, verdict, relied, misled).await
     }
 
-    /// Two runs of two conversations that went well and relied on it.
+    /// Two runs of one conversation that went well and relied on it, the second one 12 hours after the first.
     async fn proved(&self, memory: i64, at: OffsetDateTime) -> [i64; 2] {
-        [self.used(memory, at, "met", true, false).await, self.used_in(2, memory, at, "met", true, false).await]
+        let first = self.used(memory, at - Duration::hours(12), "met", true, false).await;
+        [first, self.used(memory, at, "met", true, false).await]
     }
 
     async fn used_in(
@@ -255,14 +256,10 @@ impl Bench {
 // Which dreams were of use
 
 #[tokio::test]
-async fn a_dream_that_a_good_answer_has_relied_on_was_of_use() {
+async fn a_dream_that_two_good_answers_have_relied_on_was_of_use() {
     let b = bench().await;
     let dream = b.dream("Rows before work.", NOW - DAY * 5).await;
-    let run = b.used(dream, NOW - DAY * 2, "met", true, false).await;
-    b.used(dream, NOW - DAY * 2, "met", true, false).await;
-    b.judge(NOW).await;
-    assert_eq!(b.useful("memory", dream).await, None, "a judge can be wrong in one conversation");
-    b.used_in(2, dream, NOW - DAY * 2, "met", true, false).await;
+    let [run, _] = b.proved(dream, NOW - DAY * 2).await;
     b.judge(NOW).await;
     assert_eq!((b.useful("memory", dream).await, b.state(dream).await), (Some(true), MemoryState::Active));
     // That is not looked at again, whatever becomes of the run.
@@ -271,12 +268,30 @@ async fn a_dream_that_a_good_answer_has_relied_on_was_of_use() {
     assert_eq!(b.useful("memory", dream).await, Some(true));
 }
 
+/// They are often about the same thing, and a judge that was wrong about one is then wrong about the other.
+#[tokio::test]
+async fn two_good_answers_within_12_hours_count_as_one_also_in_two_conversations() {
+    let b = bench().await;
+    let dream = b.dream("Rows before work.", NOW - DAY * 5).await;
+    let first = NOW - DAY * 3;
+    b.used(dream, first, "met", true, false).await;
+    for after in [Duration::ZERO, Duration::hours(5), Duration::hours(12) - Duration::seconds(1)] {
+        b.used(dream, first + after, "met", true, false).await;
+        b.used_in(2, dream, first + after, "met", true, false).await;
+    }
+    b.judge(NOW).await;
+    assert_eq!(b.useful("memory", dream).await, None);
+    b.used(dream, first + Duration::hours(12), "met", true, false).await;
+    b.judge(NOW).await;
+    assert_eq!(b.useful("memory", dream).await, Some(true));
+}
+
 #[tokio::test]
 async fn nothing_else_that_a_run_did_with_it_shows_that() {
     let b = bench().await;
     let ago = NOW - DAY * 2;
     let dream = b.dream("Rows before work.", NOW - DAY * 5).await;
-    b.used_in(2, dream, ago, "met", true, false).await;
+    b.used(dream, ago - DAY, "met", true, false).await;
     b.used(dream, ago, "met", false, false).await;
     b.used(dream, ago, "not_met", true, false).await;
     b.used(dream, ago, "met", true, true).await;
@@ -453,7 +468,7 @@ async fn when_one_of_the_runs_that_proved_a_dream_is_taken_back_it_is_open_again
         b.run(&format!("INSERT INTO unlearned_runs (run_id, said) VALUES ({}, 0)", runs[which])).await;
         b.judge(NOW).await;
         assert_eq!((b.useful("memory", dream).await, b.state(dream).await), (None, MemoryState::Active), "{which}");
-        b.used_in([1, 2][which], dream, NOW - DAY * 2, "met", true, false).await;
+        b.used(dream, NOW - DAY * 2, "met", true, false).await;
         b.judge(NOW).await;
         assert_eq!(b.useful("memory", dream).await, Some(true), "{which}");
     }
@@ -943,7 +958,7 @@ struct Plan {
     nights: usize,
 }
 
-/// What is of use is known once answers in two conversations have relied on it, each after two weeks in the mean. If none has
+/// What is of use is known once two answers have relied on it, each after two weeks in the mean. If none has
 /// for 28 nights, it is of none. A copy is as good as the one that it was made from, by so much more or less.
 fn nights(plan: &Plan, seed: &str) -> Went {
     const SPREAD: f64 = 0.05;
@@ -1035,13 +1050,13 @@ fn nights(plan: &Plan, seed: &str) -> Went {
     Went { replaced, mean: [before, mean(&ways)], to_best, first_gone }
 }
 
-/// After how many nights it is known of something that a recipe wrote whether it was of use, if so many conversations have to
+/// After how many nights it is known of something that a recipe wrote whether it was of use, if so many answers have to
 /// show that, and whether it was.
 #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "some weeks")]
-fn known_after(random: &mut Random, share: f64, conversations: u32) -> (usize, bool) {
+fn known_after(random: &mut Random, share: f64, answers: u32) -> (usize, bool) {
     let is_useful = random.share() < share;
     let mut known = 0;
-    for _ in 0..conversations {
+    for _ in 0..answers {
         let next = 1 + (-random.share().ln() * 14.0) as usize;
         if !is_useful || next > 28 {
             return (known + 28, false);
@@ -1057,16 +1072,16 @@ fn all_of(went: &[Went], of: impl Fn(&Went) -> f64) -> f64 {
 
 const THIRD: [f64; 3] = [1.0 / 3.0; 3];
 
-/// What it costs that one conversation is not enough.
+/// What it costs that one answer is not enough.
 #[test]
 fn a_dream_of_use_is_known_as_such_within_two_months_and_seldom_missed() {
-    let found = [1, 2].map(|conversations| {
+    let found = [1, 2].map(|answers| {
         let mut random = Random::seeded("known");
-        let all: Vec<_> = (0..10_000).map(|_| known_after(&mut random, 1.0, conversations)).collect();
+        let all: Vec<_> = (0..10_000).map(|_| known_after(&mut random, 1.0, answers)).collect();
         let mut known: Vec<usize> = all.iter().filter(|(_, is_useful)| *is_useful).map(|(known, _)| *known).collect();
         known.sort_unstable();
         let (found, half, most) = (known.len() / 100, known[known.len() / 2], known[known.len() - 1]);
-        println!("{conversations}: {found}% found, half within {half} nights, all within {most}");
+        println!("{answers}: {found}% found, half within {half} nights, all within {most}");
         (found, most)
     });
     assert!(found[1].0 >= 70 && found[1].1 <= 57, "{found:?}");
