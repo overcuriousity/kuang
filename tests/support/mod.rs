@@ -14,7 +14,7 @@ pub mod server;
 pub mod tools;
 
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use axum::Router;
 use axum::body::Body;
@@ -44,6 +44,16 @@ pub struct App {
     pub data: std::path::PathBuf,
     _dir: tempfile::TempDir,
     _place: sandbox::Place,
+}
+
+/// Sends what this thread logs to the subscriber, whatever other tests do meanwhile. With only one subscriber in the process,
+/// `tracing` asks that of the thread which comes to a line first whether the line is wanted. That can be another test, which
+/// has none, and the line would then be missing here too.
+pub fn log_to(subscriber: impl Into<tracing::Dispatch>) -> tracing::dispatcher::DefaultGuard {
+    static ANOTHER: LazyLock<tracing::Dispatch> =
+        LazyLock::new(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new()));
+    LazyLock::force(&ANOTHER);
+    tracing::dispatcher::set_default(&subscriber.into())
 }
 
 /// Without checks and without the jobs of the librarian that ask a model, which are on otherwise: their requests would

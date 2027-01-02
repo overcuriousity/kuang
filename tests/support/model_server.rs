@@ -6,6 +6,7 @@ use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::State;
 use axum::http::{HeaderMap, Response, StatusCode, Uri, header};
+use axum::serve::ListenerExt;
 use futures_util::{Stream, StreamExt};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -99,6 +100,8 @@ impl ModelServer {
         // could be given the same one, and would then be asked in its place.
         let listener = tokio::net::TcpListener::bind("127.0.0.2:0").await.unwrap();
         let url = format!("http://{}{base}", listener.local_addr().unwrap()).parse().unwrap();
+        // Otherwise each answer waits about 40 ms for the client to confirm its headers.
+        let listener = listener.tap_io(|tcp| tcp.set_nodelay(true).unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         Self { url, inner }
     }

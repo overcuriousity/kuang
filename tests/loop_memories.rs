@@ -441,7 +441,8 @@ async fn a_source_whose_memories_harm_gets_a_stricter_threshold_and_loses_it_aga
     assert_eq!((harvest(&f).await, acts(&f).await.len()), (0, 2));
 }
 
-/// As if all that is there had happened so much earlier that the next look is due.
+/// As if all that is there had happened so much earlier that the next look is due. The times have no zeros at their end, as
+/// the server writes them, because it looks for the time that it has read.
 async fn a_window_later(f: &Fixture) {
     for (table, column) in [
         ("runs", "ended_at"),
@@ -453,8 +454,8 @@ async fn a_window_later(f: &Fixture) {
     ] {
         // Without zeros at the end, as the server writes a time: it looks for some of these by their text.
         let sql = format!(
-            "UPDATE {table} SET {column} = rtrim(rtrim(
-               strftime('%Y-%m-%dT%H:%M:%f', julianday({column}) - {SOURCE_DAYS} - 1), '0'), '.') || 'Z'
+            "UPDATE {table} SET {column} =
+               rtrim(rtrim(strftime('%Y-%m-%dT%H:%M:%f', julianday({column}) - {SOURCE_DAYS} - 1), '0'), '.') || 'Z'
              WHERE {column} IS NOT NULL"
         );
         sqlx::query(sqlx::AssertSqlSafe(sql)).execute(&f.store.pool).await.unwrap();
