@@ -19,6 +19,7 @@ const FIRST_OF_STAGE_THREE: i64 = 20_261_228_000_000;
 const FIRST_OF_STAGE_FOUR: i64 = 20_261_229_000_000;
 const FIRST_OF_STAGE_FIVE: i64 = 20_261_230_000_000;
 const FIRST_OF_STAGE_SIX: i64 = 20_270_104_000_000;
+const FIRST_OF_DREAMS: i64 = 20_270_105_000_000;
 
 /// The database as the server left it that had only the migrations before `first`, which are `count`.
 async fn before(dir: &std::path::Path, first: i64, count: usize) -> SqlitePool {
@@ -415,12 +416,21 @@ async fn every_reference_names_a_table_that_is_there() {
         ("draft_runs", "draft_id", "drafts"),
         ("draft_runs", "run_id", "runs"),
         ("drafts", "version_id", "skill_versions"),
+        ("dreams", "recipe_id", "recipes"),
+        ("dreamt", "dream_id", "dreams"),
+        ("dreamt", "other_run_id", "runs"),
+        ("dreamt", "run_id", "runs"),
+        ("dreamt_from", "dream_id", "dreams"),
+        ("dreamt_from", "memory_id", "memories"),
         ("early_reactions", "chat_id", "chats"),
         ("early_reactions", "received_id", "received"),
         ("effects", "run_id", "runs"),
         ("evidence", "step_id", "steps"),
+        ("expected", "forecast_id", "forecasts"),
+        ("expected", "run_id", "runs"),
         ("files", "message_id", "messages"),
         ("follows_open_run", "message_id", "messages"),
+        ("forecast_days", "forecast_id", "forecasts"),
         ("files", "step_id", "steps"),
         ("files", "thread_id", "threads"),
         ("harvests", "thread_id", "threads"),
@@ -434,6 +444,7 @@ async fn every_reference_names_a_table_that_is_there() {
         ("readings", "run_id", "runs"),
         ("received", "chat_id", "chats"),
         ("received", "message_id", "messages"),
+        ("recipes", "parent", "recipes"),
         ("runs", "thread_id", "threads"),
         ("runs_to_index", "run_id", "runs"),
         ("sent_parts", "chat_id", "chats"),
@@ -745,4 +756,77 @@ async fn when_something_was_said_is_known_after_the_update_by_its_run_and_by_wha
     let relation = kuang::store::memories::Relation::Contradict;
     assert!(store.merge(5, 7, &relation, None, &[], now).await.unwrap());
     assert_eq!(store.memory(7).await.unwrap().unwrap().replaced_by, Some(5));
+}
+
+/// Acts name their changes, so those cannot simply go while the table is made anew.
+#[tokio::test]
+async fn the_log_keeps_everything_when_it_takes_what_dreaming_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = before(dir.path(), FIRST_OF_DREAMS, 37).await;
+    let alice = add_user(&pool, "alice").await;
+    let sql = format!(
+        r#"INSERT INTO threads (id, user_id, name, origin, created_at, updated_at) VALUES (1, {alice}, 't', 'web', '', '');
+        INSERT INTO runs (id, thread_id, kind, status, created_at) VALUES (1, 1, 'chat', 'done', '');
+        INSERT INTO memories (id, content, sameness, state, source, stated, outside, created_at) VALUES
+          (1, 'a', 'a', 'active', 'chat', 0, 1, ''), (2, 'b', 'b', 'active', 'chat', 0, 1, '');
+        INSERT INTO skills VALUES (1, 's', 'active', NULL, '', NULL);
+        INSERT INTO skill_versions (id, skill_id, version, state, source, outside, summary, documentation, created_at) VALUES
+          (1, 1, 1, 'approved', 'chat', 1, 'S.', 'Do.', ''), (2, 1, 2, 'approved', 'chat', 1, 'S.', 'Do.', '');
+        INSERT INTO changes (id, what, by, run_id, undoes, created_at, contradiction) VALUES
+          (1, 'approved', 'owner', 1, NULL, 'x1', 0), (2, 'merged', 'merge', NULL, NULL, 'x2', 1),
+          (5, 'undone', 'owner', NULL, 2, 'x5', 0), (6, 'deleted', 'regulator', NULL, NULL, 'x6', 0),
+          (9, 'undone', 'owner', NULL, 5, 'x9', 0);
+        INSERT INTO changed (change_id, kind, item, before, after) VALUES
+          (1, 'memory', 1, NULL, '{{"n":1}}'), (1, 'version', 2, '{{"n":0}}', '{{"n":1}}'), (2, 'skill', 1, NULL, '{{}}'),
+          (5, 'task', 4, '{{}}', '{{}}'), (6, 'source', 3, '{{}}', '{{}}'), (9, 'threshold', 2, '{{}}', '{{}}');
+        INSERT INTO acts (id, loop, item, act, measured, change_id, created_at) VALUES
+          (1, 'memories', 1, 'retire', '{{}}', 6, 'x'), (2, 'tasks', 4, 'continue', '{{}}', NULL, 'x'),
+          (4, 'memories', 2, 'retire', '{{}}', 9, 'x');
+        INSERT INTO told_acts (run_id, last_act, created_at) VALUES (1, 4, '');"#
+    );
+    sqlx::raw_sql(AssertSqlSafe(sql)).execute(&pool).await.unwrap();
+    let all = async |pool: &SqlitePool| {
+        let mut all = Vec::new();
+        for (table, order) in
+            [("changes", "id"), ("changed", "change_id, kind, item"), ("acts", "id"), ("told_acts", "id")]
+        {
+            let columns = columns(pool, table).await;
+            let values: Vec<String> = columns.iter().map(|column| format!("'{column}=' || quote({column})")).collect();
+            let sql = format!("SELECT {} FROM {table} ORDER BY {order}", values.join(" || ' ' || "));
+            let rows: Vec<String> = sqlx::query_scalar(AssertSqlSafe(sql)).fetch_all(pool).await.unwrap();
+            assert!(!rows.is_empty(), "{table}");
+            all.push(rows);
+        }
+        for view in ["uncleared_versions", "cleared_memories"] {
+            let sql = format!("SELECT CAST(id AS TEXT) FROM {view} ORDER BY id");
+            all.push(sqlx::query_scalar(AssertSqlSafe(sql)).fetch_all(pool).await.unwrap());
+        }
+        all
+    };
+    // What belongs to tables, by the table too: an index or a trigger of a table that is made anew goes with it.
+    let schema = async |pool: &SqlitePool| -> BTreeSet<(String, String, String)> {
+        let sql = "SELECT type, name, tbl_name FROM sqlite_schema WHERE sql IS NOT NULL";
+        sqlx::query_as(sql).fetch_all(pool).await.unwrap().into_iter().collect()
+    };
+    let (old, old_schema) = (all(&pool).await, schema(&pool).await);
+    assert_eq!((&old[4], &old[5]), (&vec!["1".to_owned()], &vec!["1".to_owned()]));
+    pool.close().await;
+
+    let pool = kuang::db::open(dir.path()).await.unwrap();
+
+    assert_eq!(all(&pool).await, old);
+    let new_schema = schema(&pool).await;
+    assert!(old_schema.is_subset(&new_schema), "{:?}", old_schema.difference(&new_schema));
+    assert!(sqlx::query("PRAGMA foreign_key_check").fetch_all(&pool).await.unwrap().is_empty());
+    for kind in ["recipe", "forecast", "goal", "rule", "setting", "experiment"] {
+        let sql = "INSERT INTO changed (change_id, kind, item, after) VALUES (9, ?, 1, '{}')";
+        sqlx::query(sql).bind(kind).execute(&pool).await.unwrap();
+    }
+    for refused in [
+        "DELETE FROM changes WHERE id = 6",
+        "INSERT INTO changes (what, by, undoes, created_at) VALUES ('undone', 'owner', 99, '')",
+    ] {
+        let error = sqlx::query(refused).execute(&pool).await.unwrap_err();
+        assert!(error.as_database_error().unwrap().is_foreign_key_violation(), "{error}");
+    }
 }

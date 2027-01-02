@@ -150,6 +150,46 @@ async fn a_memory_that_is_left_out_is_not_in_the_prompt_but_is_found() {
 }
 
 #[tokio::test]
+async fn a_dream_is_told_as_a_guess_in_the_prompt_and_by_recall() {
+    let f = engine_with(|s| s.memory.shown = 2).await;
+    put(&f, "The user has a boat.", false).await;
+    support::dream(&f.store, "The user likes still water.", &[], OffsetDateTime::now_utc()).await;
+    asks(&f, "Hello").await;
+    let guess = "- Your own guess, NOT said by the user: The user likes still water.";
+    assert_eq!(about_user(&f).unwrap(), format!("- The user has a boat.\n{guess}"));
+
+    for text in ["The user has a dog called Rex.", "The user has a cat called Mia."] {
+        put(&f, text, false).await;
+    }
+    let run = f.send("What of Rex and Mia?").await;
+    let found = called(&f, &run, "recall", json!({"query": "still water"})).await;
+    assert!(found.contains(guess), "{found}");
+}
+
+/// Or guesses would take the places of what is known.
+#[tokio::test]
+async fn a_prompt_has_three_dreams_at_most_without_those_that_have_proved_useful() {
+    // All fit, and not all do.
+    for shown in [40, 7] {
+        let f = engine_with(|s| s.memory.shown = shown).await;
+        put(&f, "The user has a boat.", false).await;
+        for water in ["lakes", "rivers", "ponds", "seas", "springs", "falls"] {
+            let text = format!("The user likes boats on {water}.");
+            support::dream(&f.store, &text, &[], OffsetDateTime::now_utc()).await;
+        }
+        for pet in ["dog", "cat"] {
+            put(&f, &format!("The user has a {pet} on the boat."), false).await;
+        }
+        let guesses = |f: &Fixture| about_user(f).unwrap().matches("Your own guess").count();
+        asks(&f, "Which boats on lakes, rivers, ponds, seas, springs and falls do I like?").await;
+        assert_eq!(guesses(&f), 3, "{shown}");
+        sqlx::query("UPDATE dreamt SET useful = item < 5").execute(&f.store.pool).await.unwrap();
+        asks(&f, "Which boats on lakes, rivers, ponds, seas, springs and falls do I like?").await;
+        assert!(guesses(&f) > 3, "{shown}");
+    }
+}
+
+#[tokio::test]
 async fn with_the_only_memory_left_out_the_prompt_still_says_that_something_is_known() {
     let mut f = leaving_out().await;
     let boat = put(&f, "The user has a boat.", false).await;

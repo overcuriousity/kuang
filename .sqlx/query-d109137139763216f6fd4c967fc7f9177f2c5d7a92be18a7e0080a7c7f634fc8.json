@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE dreams SET status = 'done' WHERE id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "d109137139763216f6fd4c967fc7f9177f2c5d7a92be18a7e0080a7c7f634fc8"
+}

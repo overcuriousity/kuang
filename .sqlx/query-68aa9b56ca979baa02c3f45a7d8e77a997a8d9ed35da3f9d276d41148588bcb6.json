@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO recipes (phase, settings, prompt, state, why, created_at) VALUES (?, ?, '', 'active', ?, ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": []
+  },
+  "hash": "68aa9b56ca979baa02c3f45a7d8e77a997a8d9ed35da3f9d276d41148588bcb6"
+}

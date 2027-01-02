@@ -9,7 +9,7 @@ use serde_json::Value;
 use crate::engine::question;
 use crate::error::Error;
 use crate::llm::{Finish, LlmError, Pool, PoolError, Request, object_in};
-use crate::memory::valid::sameness;
+use crate::memory::valid::{plainly_quoted, sameness};
 use crate::store::Usage;
 use crate::tools::redact::Redactor;
 
@@ -104,7 +104,7 @@ impl Asker<'_> {
 }
 
 /// A small model repeats the examples of its prompt when it finds nothing else to say.
-pub(super) fn is_an_example(prompt: &str, text: &str) -> bool {
-    let (prompt, text) = (sameness(prompt), sameness(text));
+pub(crate) fn is_an_example(prompt: &str, text: &str) -> bool {
+    let (prompt, text) = (sameness(&plainly_quoted(prompt)), sameness(&plainly_quoted(text)));
     ["", "."].iter().any(|end| prompt.contains(&format!("\"{text}{end}\"")))
 }

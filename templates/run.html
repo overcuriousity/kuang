@@ -6,6 +6,9 @@
     {%- for (name, version, said) in given.skills %}
       <li class="kg-item"><a class="oc-link--data" href="/skills/{{ name }}">Skill {{ name }}</a><span class="oc-secondary">Version {{ version }}</span>{% for one in said %}<span class="oc-secondary">{{ one }}</span>{% endfor %}</li>
     {%- endfor %}
+    {%- for (day, text) in given.expected %}
+      <li class="kg-item"><span class="kg-text">{{ text }}</span><span class="oc-secondary">Expected on {{ day }}, not certain</span></li>
+    {%- endfor %}
     </ul>
 {%- endmacro -%}
 <div class="kg-page oc-stack">

@@ -7,6 +7,7 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 use serde::de::IgnoredAny;
+use unicode_normalization::UnicodeNormalization;
 
 use crate::store::{Message, Role};
 use crate::tools::path::{ATTACHMENT, UNHEARD, UNSEEN, VOICE, readable, readable_lines};
@@ -138,6 +139,53 @@ fn is_repetitive(lower: &str) -> bool {
 pub(crate) fn sameness(text: &str) -> String {
     let words = text.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ");
     words.trim_end_matches(['.', '。', ' ']).to_owned()
+}
+
+/// With `"` for every mark of quotation, as it is in any language. An apostrophe stays.
+pub(crate) fn plainly_quoted(text: &str) -> String {
+    const MARKS: &[char] = &['“', '”', '„', '‟', '«', '»', '‹', '›', '‘', '‚', '「', '」', '『', '』', '＂'];
+    let mut plain = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let all: Vec<char> = line.chars().collect();
+        let at = |place: Option<usize>| place.and_then(|place| all.get(place).copied()).unwrap_or(' ');
+        let (before, after) = (|place: usize| at(place.checked_sub(1)), |place: usize| at(Some(place + 1)));
+        let is_single = |place: usize| matches!(all[place], '\'' | '’');
+        let ends = |place: usize| is_single(place) && !before(place).is_whitespace() && !after(place).is_alphanumeric();
+        let mut is_open = false;
+        for (place, mark) in all.iter().enumerate() {
+            let begins = || !before(place).is_alphanumeric() && !after(place).is_whitespace();
+            let is_mark =
+                if is_open { ends(place) } else { is_single(place) && begins() && (place + 2..all.len()).any(ends) };
+            if is_mark || matches!(mark, '‘' | '‚') {
+                is_open = !is_open;
+            }
+            plain.push(if is_mark || MARKS.contains(mark) { '"' } else { *mark });
+        }
+    }
+    plain
+}
+
+/// The words of a text with what stands at them, such as the minus of a number, and in their order. Two texts for which these
+/// are equal say the same in any language. An article can come and go. The German "die" is left in, because it is an English
+/// verb, and so is one in capitals, because it can be a name: a blood group, or a vitamin.
+pub(crate) fn telling(text: &str) -> Vec<String> {
+    const ARTICLES: &[&str] =
+        &["a", "an", "the", "der", "das", "den", "dem", "des", "ein", "eine", "einen", "einem", "einer", "eines"];
+    const QUOTES: &[char] = &['"', '\'', '(', ')', '„', '“', '”', '‘', '’', '«', '»'];
+    const ENDS: &[char] = &['.', ',', ';', ':', '!', '。', '，', '、'];
+    let text: String = text.nfkc().collect();
+    let words = text
+        .split_whitespace()
+        .map(|word| {
+            // Not at the start: a number can begin with its point.
+            word.trim_start_matches(QUOTES).trim_end_matches(|c| QUOTES.contains(&c) || ENDS.contains(&c))
+        })
+        .filter(|word| !word.is_empty());
+    let words = words.enumerate().filter(|(place, word)| {
+        let first = if *place == 0 { word.to_lowercase() } else { String::new() };
+        !ARTICLES.contains(word) && !ARTICLES.contains(&first.as_str())
+    });
+    words.map(|(_, word)| word.to_lowercase()).collect()
 }
 
 /// The [`sameness`] of a text that is not kept any more.

@@ -34,7 +34,8 @@ impl Anthropic {
         let version = (HeaderName::from_static("anthropic-version"), HeaderValue::from_static(API_VERSION));
         let api_key = |key: &str| (HeaderName::from_static("x-api-key"), key.to_owned());
         let http =
-            Http::new(&server, backend.api_key.as_ref(), url, HeaderMap::from_iter([version]), api_key, timeouts)?;
+            Http::new(&server, backend.api_key.as_ref(), url, HeaderMap::from_iter([version]), api_key, timeouts)?
+                .within(backend.allowance.clone());
         Ok(Self { http, model: backend.model.clone(), images: backend.images })
     }
 

@@ -319,6 +319,7 @@ impl Inner {
         let stores = stores(&store).boxed().await.map_err(|error| self.unusable(&error))?;
         let base = BaseClient::new(stores, ThreadingSupport::Disabled, DmRoomDefinition::default());
         let client = self.builder()?.base_client(base.clone()).build().await.map_err(|error| self.unusable(&error))?;
+        self.hush_before_sending(&client, &base);
         // What the databases have beside them gets the permissions of the database.
         for entry in std::fs::read_dir(&store).map_err(|error| self.unusable(&error))? {
             let done = entry.and_then(|entry| std::fs::set_permissions(entry.path(), Permissions::from_mode(0o600)));

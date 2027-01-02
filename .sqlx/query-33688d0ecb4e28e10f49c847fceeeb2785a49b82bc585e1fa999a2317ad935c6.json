@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE dreamt SET useful = ?, judged_at = ? WHERE kind = 'memory' AND item = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "33688d0ecb4e28e10f49c847fceeeb2785a49b82bc585e1fa999a2317ad935c6"
+}

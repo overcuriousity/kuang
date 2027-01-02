@@ -1,0 +1,64 @@
+<section class="oc-stack" id="dreaming" aria-labelledby="dreaming-title">
+    <h2 class="oc-text-section" id="dreaming-title">Dreaming</h2>
+    <p class="oc-secondary">At night a model guesses what follows from your memories and when you will write. Each guess is marked as one.</p>
+    <p>{{ told }}</p>
+    {%- if let Some(why) = why %}
+    <p class="oc-secondary">{{ why }}</p>
+    {%- endif %}
+    {%- if !dreamt.is_empty() %}
+    <details id="dreamt">
+      <summary>What it has dreamt and what became of it</summary>
+      <ul class="kg-tasks" role="list">
+      {%- for one in dreamt %}
+        <li id="dreamt-{{ one.id }}">
+          <p class="kg-text">{{ one.text }}</p>
+          <p class="kg-facts oc-secondary"><a class="oc-link--data" href="{{ one.place }}">{{ one.name }}</a><span>{{ one.state }}</span><span>{{ one.use_of }}</span>{% if one.outside %}<span>With text from a web page, a file or a command</span>{% endif %}<a class="oc-link--data" href="#recipe-{{ one.recipe }}">Recipe {{ one.recipe }}</a></p>
+        </li>
+      {%- endfor %}
+      </ul>
+    </details>
+    {%- endif %}
+    {%- if forecasts.is_empty() %}
+    <p class="oc-empty">No predictions yet. They take messages of yours on at least 7 different days.</p>
+    {%- else %}
+    <details id="forecasts">
+      <summary>{{ predicted }}</summary>
+      <ul class="kg-tasks" role="list">
+      {%- for one in forecasts %}
+        <li id="forecast-{{ one.id }}">
+          <p class="kg-text">{{ one.text }}</p>
+          <p class="oc-secondary">{{ one.counted }}</p>
+          <p class="kg-facts oc-secondary"><span>Prediction {{ one.id }}</span><span>{{ one.state }}</span>{% if let Some(certain) = one.certain %}<span>{{ certain }}</span>{% endif %}<span>Since {{ one.since }}</span>{% if let Some((change, place)) = one.change %}<a class="oc-link--data" href="{{ place }}">Change {{ change }}</a>{% endif %}</p>
+        </li>
+      {%- endfor %}
+      </ul>
+    </details>
+    {%- endif %}
+    {%- if recipes.is_empty() %}
+    <p class="oc-empty">No recipes yet. Kuang begins with nine ways to dream once dreaming is on.</p>
+    {%- else %}
+    <details id="recipes">
+      <summary>{{ recipes.len() }} recipes, and how often each was of use</summary>
+      <ul class="kg-tasks" role="list">
+      {%- for one in recipes %}
+        <li id="recipe-{{ one.view.id }}">
+          <p class="kg-task__content">Recipe {{ one.view.id }}: {{ one.view.phase.in_words() }}</p>
+          <p>{{ one.view.told }}</p>
+          <p class="kg-facts">{% for part in one.view.record() %}<span>{{ part }}</span>{% endfor %}{% if let Some(percent) = one.view.percent() %}<span>{{ percent }}</span>{% endif %}</p>
+          <p class="kg-text oc-secondary">{{ one.why }}</p>
+          {%- if let Some(task) = one.task %}
+          <p class="kg-text oc-secondary">Its task: {{ task }}</p>
+          {%- endif %}
+          {%- if one.view.parent.is_some() || one.change.is_some() %}
+          <p class="kg-facts oc-secondary">{% if let Some(parent) = one.view.parent %}<span>Made from recipe {{ parent }}</span>{% endif %}{% if let Some((change, place)) = one.change %}<a class="oc-link--data" href="{{ place }}">Change {{ change }}</a>{% endif %}</p>
+          {%- endif %}
+        </li>
+      {%- endfor %}
+      </ul>
+    </details>
+    {%- endif %}
+    <details id="dream-log"{% if is_log_open %} open{% endif %}>
+      <summary>Changes of recipes and predictions</summary>
+      {{ log }}
+    </details>
+  </section>

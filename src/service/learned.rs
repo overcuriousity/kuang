@@ -5,6 +5,7 @@ use oc_kit::identity::users::User;
 use time::{Duration, OffsetDateTime};
 
 use super::{Service, ServiceParts, counted, unprocessable};
+use crate::dream::PhaseName;
 use crate::error::Error;
 use crate::memory::{embed, librarian, valid};
 use crate::store::changes::{Area, Change, Kind, MergedInto, Undone};
@@ -52,6 +53,8 @@ pub struct MemoryDetail {
     pub found_in: Option<FoundIn>,
     /// Those whose place it has taken, by an edit or a merge.
     pub instead_of: Vec<Memory>,
+    /// The memories that it was made from, if a dream has written it.
+    pub dreamt_from: Vec<i64>,
     /// The merge that has put it there. Undoing that brings them back.
     pub merge: Option<MergedInto>,
     /// A loop has taken it out of use, most often because it harmed more often than it helped.
@@ -116,6 +119,10 @@ pub enum Touched {
     Task(Box<Task>, Option<String>),
     Source(Strictness),
     Threshold(Moved),
+    /// Its number, what it is for, and why it is there.
+    Recipe(i64, PhaseName, String),
+    /// The number and the text of what a dream expects.
+    Forecast(i64, String),
     /// It was deleted so long ago that only its number is left.
     Gone(Kind, i64),
 }
@@ -225,11 +232,13 @@ impl Service {
         let ids: Vec<i64> = memories.iter().map(|memory| memory.id).collect();
         let (gone, merges) = (self.parts.store.replaced_by(&ids).await?, self.parts.store.merges_into(&ids).await?);
         let found_in = self.parts.store.found_in(&ids).await?;
+        let sources = self.parts.store.sources_of(&ids).await?;
         let retired = self.parts.store.retired_among(&ids).await?;
         let unused = self.parts.store.unused_among(&ids).await?;
         let detail = |memory: Memory| MemoryDetail {
             found_in: found_in.iter().find(|place| place.memory == memory.id).cloned(),
             instead_of: gone.iter().filter(|gone| gone.replaced_by == Some(memory.id)).cloned().collect(),
+            dreamt_from: sources.iter().filter(|(of, _)| *of == memory.id).map(|(_, source)| *source).collect(),
             merge: merges.iter().find(|merge| merge.memory == memory.id).copied(),
             is_retired: retired.contains(&memory.id),
             is_unused: unused.contains(&memory.id),
@@ -410,6 +419,11 @@ impl Service {
                 Kind::Skill => store.skill_with_id(changed.item).await?.map_or(gone, Touched::Skill),
                 Kind::Source => Touched::Source(store.strictness_after(changed).await?),
                 Kind::Threshold => Touched::Threshold(store.threshold_after(changed).await?),
+                Kind::Recipe => {
+                    let (phase, why) = store.recipe_in_log(changed.item).await?;
+                    Touched::Recipe(changed.item, phase, why)
+                }
+                Kind::Forecast => Touched::Forecast(changed.item, store.forecast_text(changed.item).await?),
                 Kind::Task => match store.task(changed.item).await? {
                     Some(task) => Touched::Task(Box::new(task), text_before(changed)),
                     None => gone,
@@ -590,7 +604,7 @@ impl Service {
         self.change_made(Kind::Skill, skill.id, before).await
     }
 
-    /// What the prompt of the run was given of memories and skills.
+    /// What the prompt of the run was given of memories, skills and predictions.
     pub async fn given_to(&self, user: &User, run: i64) -> Result<Given, Error> {
         self.check_owner(user)?;
         self.parts.store.owned_run(user.id, run).await?;

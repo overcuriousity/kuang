@@ -20,7 +20,7 @@ use kuang::memory::merge::{MergeParts, Merges};
 use kuang::memory::pairs::{PairParts, Pairs};
 use kuang::store::changes::{Source, Undone, What};
 use kuang::store::index::Indexed;
-use kuang::store::memories::{Added, MemoryState, NewMemory};
+use kuang::store::memories::{Added, MemoryState, NewMemory, Relation};
 use kuang::tools::redact::Redactor;
 use serde_json::{Value, json};
 use support::model_server::{ModelServer, Reply};
@@ -112,6 +112,7 @@ impl Bench {
             nights: Nights::default(),
             retires: true,
             pairs: Some(Pairs::new(pairs)),
+            dreams: None,
         })
     }
 
@@ -257,6 +258,62 @@ async fn at_night_too_the_later_one_of_a_contradiction_stays() {
     b.night(NOW + DAY * 2).await;
     assert_eq!((b.state(c).await, b.state(d).await), (MemoryState::Active, MemoryState::Active));
     assert_eq!(b.asked(), pairs(&[["A", "B"], ["C", "D"]]));
+}
+
+#[tokio::test]
+async fn a_dream_is_compared_with_all_that_is_near_but_what_it_was_made_from() {
+    for by_meaning in [true, false] {
+        let b = bench(by_meaning).await;
+        let (a, _) = (b.add("Ada mends clocks", 0.0).await, b.add("Ada mends clocks often", 25.0).await);
+        let one = support::dream(&b.t, "Ada mends clocks gladly", &[a], NOW).await;
+        let other = support::dream(&b.t, "Ada mends clocks quietly", &[a], NOW).await;
+        for (dream, angle) in [(one, 10.0_f32), (other, 15.0)] {
+            let vector = [angle.to_radians().cos(), angle.to_radians().sin()];
+            b.t.store.set_vector(Indexed::Memory, dream, MODEL, &vector).await.unwrap();
+        }
+        b.night(NOW).await;
+        let mut asked = b.asked();
+        asked.sort();
+        let all = [
+            ["Ada mends clocks", "Ada mends clocks often"],
+            ["Ada mends clocks gladly", "Ada mends clocks quietly"],
+            ["Ada mends clocks often", "Ada mends clocks gladly"],
+            ["Ada mends clocks often", "Ada mends clocks quietly"],
+        ];
+        assert_eq!(asked, pairs(&all), "{by_meaning}");
+    }
+}
+
+#[tokio::test]
+async fn a_dream_of_a_merge_is_not_compared_with_its_parts_once_that_is_undone() {
+    let b = bench(false).await;
+    let (one, other) = (b.add("Ada mends clocks", 0.0).await, b.add("Ada mends clocks often", 0.0).await);
+    let both = Relation::BothNeeded("Ada often mends clocks at home".into());
+    assert!(b.t.store.merge(one, other, &both, None, &[], NOW).await.unwrap());
+    let merge = b.t.store.changes(1, None).await.unwrap()[0].id;
+    support::dream(&b.t, "Ada mends clocks gladly", &[other + 1], NOW).await;
+    b.t.store.undo(merge, NOW).await.unwrap();
+    b.night(NOW).await;
+    assert_eq!(b.asked(), pairs(&[]));
+}
+
+#[tokio::test]
+async fn at_night_a_dream_goes_unless_both_are_needed_and_what_no_dream_has_written_stays() {
+    for (answer, becomes) in [
+        ("contradict", MemoryState::Replaced),
+        ("first_says_all", MemoryState::Replaced),
+        ("second_says_all", MemoryState::Replaced),
+        ("both_needed", MemoryState::Active),
+    ] {
+        let b = bench(true).await;
+        b.server.follow_with(move |_| (std::time::Duration::ZERO, Reply::Text(relation(answer))));
+        let known = b.add("Ada mends clocks", 0.0).await;
+        let dream = support::dream(&b.t, "Ada mends no clocks", &[], NOW + DAY).await;
+        b.t.store.set_vector(Indexed::Memory, dream, MODEL, &[1.0, 0.0]).await.unwrap();
+        b.night(NOW).await;
+        assert_eq!((b.state(known).await, b.state(dream).await), (MemoryState::Active, becomes), "{answer}");
+        assert_eq!(b.server.requests().len(), 1, "no sentence is asked for");
+    }
 }
 
 #[tokio::test]

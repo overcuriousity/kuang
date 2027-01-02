@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO dreamt (dream_id, kind, item) VALUES (?, ?, ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "bfbd94292c7fb87d515bd13a526614c0c2b3dbe96ce2a4adde446b034207da9d"
+}

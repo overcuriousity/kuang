@@ -42,6 +42,7 @@ fn job_with(f: &Fixture, window: &str, timezone: &str) -> Housekeeping {
         nights: Nights::default(),
         retires: true,
         pairs: None,
+        dreams: None,
     })
 }
 
@@ -278,6 +279,37 @@ async fn a_run_that_something_needs_keeps_its_steps() {
         assert_eq!(count(&f, &format!("steps WHERE run_id = {id} AND output IS NOT NULL")).await, 2, "{what}");
     }
     assert_eq!(count(&f, &format!("steps WHERE run_id = {free} AND output IS NOT NULL")).await, 0);
+}
+
+/// The judge that is asked about a dream is shown what all had in view that it comes from.
+#[tokio::test]
+async fn the_runs_behind_a_marked_dream_keep_their_steps_however_far_behind_it_they_are() {
+    let f = engine().await;
+    let (now, old) = (now(), now() - Duration::days(91));
+    f.store.store.add_first_recipes(now).await.unwrap();
+    let (behind, free) = (chat(&f, old).await, chat(&f, old).await);
+    // A dream of a dream of what was merged from a memory of the run. Only the last one is still there.
+    run(
+        &f,
+        &format!(
+            "INSERT INTO memories (id, content, sameness, state, source, outside, run_id, replaced_by, purged_at, created_at) VALUES
+               (2, 'm2', 'm2', 'deleted', 'merge', 1, NULL, NULL, '2026-01-02T00:00:00Z', '2026-01-01T00:00:00Z'),
+               (1, '', 'm1', 'replaced', 'chat', 1, {behind}, 2, '2026-01-02T00:00:00Z', '2026-01-01T00:00:00Z'),
+               (3, '', 'm3', 'deleted', 'dream', 1, NULL, NULL, '2026-01-02T00:00:00Z', '2026-01-01T00:00:00Z'),
+               (4, 'm4', 'm4', 'active', 'dream', 1, NULL, NULL, NULL, '2026-01-01T00:00:00Z');
+             INSERT INTO dreams (id, recipe_id, night, status, created_at) VALUES
+               (1, 1, '2026-01-01', 'done', '2026-01-01T00:00:00Z'), (2, 1, '2026-01-01', 'done', '2026-01-01T00:00:00Z');
+             INSERT INTO dreamt (dream_id, kind, item) VALUES (1, 'memory', 3), (2, 'memory', 4);
+             INSERT INTO dreamt_from (dream_id, memory_id) VALUES (1, 2), (2, 3)"
+        ),
+    )
+    .await;
+    newest(&f, now).await;
+    run(&f, "UPDATE asked_runs SET done = 1").await;
+    clean(&f, now).await;
+    for (id, left) in [(behind, 2), (free, 0)] {
+        assert_eq!(count(&f, &format!("steps WHERE run_id = {id} AND output IS NOT NULL")).await, left);
+    }
 }
 
 /// What an owner can still bring back needs its runs as what is in use does: a judge is asked about them, or a skill is
@@ -1049,13 +1081,13 @@ async fn a_night_by_hand_does_all_that_is_due_whatever_the_clock_says() {
         // Also when the last night was done already.
         old_file(&a).await;
         let before = files_left(&a).await;
-        let NightReport { done, left } = a.st.service.night(&user).await.unwrap();
+        let NightReport { done, left, .. } = a.st.service.night(&user).await.unwrap();
         assert_eq!(left, Vec::<&str>::new());
         let gone = u64::try_from(before - files_left(&a).await).unwrap();
         assert!(gone > 0);
         assert_eq!(done.get("files"), Some(&gone), "{done:?}");
     }
-    let NightReport { done, left } = a.st.service.night(&user).await.unwrap();
+    let NightReport { done, left, .. } = a.st.service.night(&user).await.unwrap();
     assert!(done.is_empty() && left.is_empty(), "{done:?} {left:?}");
     a.st.service.shutdown().await;
 }
@@ -1068,8 +1100,8 @@ async fn a_night_by_hand_after_a_gap_leaves_all() {
     sqlx::query(sql).bind(now() - Duration::days(31)).execute(&a.st.pool).await.unwrap();
     old_file(&a).await;
     a.st.service.resume().await.unwrap();
-    let NightReport { done, left } = a.st.service.night(&user).await.unwrap();
-    assert!(done.is_empty() && left.len() == 14, "{done:?} {left:?}");
+    let NightReport { done, left, .. } = a.st.service.night(&user).await.unwrap();
+    assert!(done.is_empty() && left.len() == 15, "{done:?} {left:?}");
     assert_eq!(files_left(&a).await, 2);
     a.st.service.shutdown().await;
 }
@@ -1153,7 +1185,7 @@ async fn a_night_by_hand_begins_with_the_first_part_also_in_an_open_night() {
         .execute(&a.st.pool)
         .await
         .unwrap();
-    let NightReport { done, left } = a.st.service.night(&user).await.unwrap();
+    let NightReport { done, left, .. } = a.st.service.night(&user).await.unwrap();
     assert!(done.contains_key("files") && left.is_empty(), "{done:?} {left:?}");
     a.st.service.shutdown().await;
 }
@@ -1233,7 +1265,7 @@ async fn a_night_by_hand_says_that_there_are_more_pairs_than_one_night_asks_abou
     a.st.service.resume().await.unwrap();
     let user = users::by_username(&a.st.pool, "alice").await.unwrap().unwrap();
     for pairs in [Some(&50), None] {
-        let NightReport { done, left } = a.st.service.night(&user).await.unwrap();
+        let NightReport { done, left, .. } = a.st.service.night(&user).await.unwrap();
         assert_eq!((done.get("pairs"), left), (pairs, vec!["pairs"]));
     }
     a.st.service.shutdown().await;
@@ -1299,6 +1331,8 @@ async fn no_step_reads_a_whole_table() {
         "SCAN j",
         "SCAN skill_runs_after",
         "SCAN tasks_at_hand",
+        // What marked dreams were made from.
+        "SCAN b",
         "USE TEMP B-TREE FOR ORDER BY",
         "USE TEMP B-TREE FOR LAST TERM OF ORDER BY",
     ];

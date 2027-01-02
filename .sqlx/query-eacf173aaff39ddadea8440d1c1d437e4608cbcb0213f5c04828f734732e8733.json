@@ -1,0 +1,50 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT hit AS \"hit: bool\", others_hit AS \"others_hit: u32\", others AS \"others: u32\"\n           FROM forecast_days WHERE forecast_id = ? AND day > ? ORDER BY day",
+  "describe": {
+    "columns": [
+      {
+        "name": "hit: bool",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "forecast_days",
+            "name": "hit"
+          }
+        }
+      },
+      {
+        "name": "others_hit: u32",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "forecast_days",
+            "name": "others_hit"
+          }
+        }
+      },
+      {
+        "name": "others: u32",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "forecast_days",
+            "name": "others"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "eacf173aaff39ddadea8440d1c1d437e4608cbcb0213f5c04828f734732e8733"
+}

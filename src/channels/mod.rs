@@ -411,6 +411,12 @@ pub enum Parcel {
 }
 
 impl State {
+    /// Whether messages that were sent can be missing. It takes a moment to fetch what came while there was no connection.
+    pub(crate) fn is_behind(&self, now: OffsetDateTime) -> bool {
+        const FETCHED: time::Duration = time::Duration::minutes(5);
+        !matches!(self, Self::Connected { since, .. } if now - *since >= FETCHED)
+    }
+
     /// For the status, which has no room for more.
     pub fn in_words(&self) -> String {
         match self {

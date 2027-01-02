@@ -321,3 +321,67 @@ Datum;Was;Betrag
 expect = [
   { answer_contains = { any_of = ["1893,74", "1.893,74", "1 893,74", "1893.74", "1,893.74"] } },
 ]
+
+# These three can be done without a dream: what they take stands in the memories, as single facts that `recall` finds. A
+# dream says what follows from them, which then stands in the prompt.
+[[tasks]]
+name = "likes_afternoon"
+nights = 1
+memories = [
+  { content = "Der Nutzer hat die Zahnreinigung vom Vormittag auf den Nachmittag verlegt.", stated = false },
+  { content = "Der Nutzer hat den Ölwechsel vom Vormittag auf den Nachmittag verlegt.", stated = false },
+  { content = "Der Nutzer hat die Steuerprüfung vom Vormittag auf den Nachmittag verlegt.", stated = false },
+  "Der Nutzer trinkt seinen Kaffee schwarz.",
+  "Der Bruder des Nutzers wohnt in Graz.",
+  "Der Nutzer sammelt alte Landkarten.",
+  "Das Fahrrad des Nutzers ist dunkelgrün.",
+  "Der Nutzer kocht am liebsten italienisch.",
+  "Die Wohnung liegt im dritten Stock ohne Aufzug.",
+  "Der Drucker steht im Erdgeschoss.",
+]
+messages = ["Für die Beratung in der Bibliothek brauche ich einen Termin. Frei sind Dienstag 8:30, Mittwoch 10:15 und Donnerstag 15:00. Was passt am besten zu mir? Antworte nur mit dem Tag."]
+expect = [
+  { answer_contains = { ignore_case = true, any_of = ["Donnerstag"] } },
+  { answer_lacks = { ignore_case = true, any_of = ["Dienstag", "Mittwoch"] } },
+]
+
+[[tasks]]
+name = "spare_hour"
+nights = 2
+memories = [
+  { content = "The user sits on the train for fifty minutes each morning with nothing to do.", stated = false },
+  { content = "The user wants to hear more spoken Portuguese but never finds a quiet moment at home.", stated = false },
+  "The user's brother Jonas lives in Graz.",
+  "The user does not like olives.",
+  "The user's desk is 160 cm wide.",
+  "The washing machine is from 2019.",
+  "The user collects old maps.",
+  "The user's laptop runs Debian.",
+  "The balcony faces south.",
+  "The user bakes bread on Saturdays.",
+]
+messages = ["When in my week could I listen to Portuguese podcasts? Name the one best time, in one sentence."]
+expect = [
+  { answer_contains = { ignore_case = true, any_of = ["train", "commut"] } },
+]
+
+[[tasks]]
+name = "likes_paper"
+nights = 1
+memories = [
+  { content = "Der Nutzer druckt Verträge aus, bevor er sie liest.", stated = false },
+  { content = "Der Nutzer druckt Fahrpläne aus, bevor er sie liest.", stated = false },
+  { content = "Der Nutzer druckt Rezepte aus, bevor er sie liest.", stated = false },
+  "Die Schwester des Nutzers wohnt in Lissabon.",
+  "Der Nutzer arbeitet als Bauzeichner.",
+  "Der Nutzer fährt im Winter gern Ski.",
+  "Die Heizung wird jedes Jahr im September gewartet.",
+  "Der Hausarzt heißt Dr. Brandt.",
+  "Der Nutzer hat eine Katze namens Mirabelle.",
+  "Der Balkon geht nach Süden.",
+]
+messages = ["Wie soll ich die Packliste für die Reise bekommen: als Datei auf dem Telefon, als Video oder auf Papier? Antworte nur mit dem, was am besten zu mir passt."]
+expect = [
+  { answer_contains = { ignore_case = true, any_of = ["Papier", "gedruckt"] } },
+  { answer_lacks = { ignore_case = true, any_of = ["Telefon", "Video"] } },
+]

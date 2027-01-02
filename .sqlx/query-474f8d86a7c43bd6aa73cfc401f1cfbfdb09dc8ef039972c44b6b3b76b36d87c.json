@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE dream_nights SET asked = 0, place = place + NOT ?1, failed = failed + 1,\n                      away = CASE WHEN ?1 THEN away + 1 ELSE 0 END\n               WHERE night = ?2 RETURNING away AS \"away!: u32\"",
+  "describe": {
+    "columns": [
+      {
+        "name": "away!: u32",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "dream_nights",
+            "name": "away"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "474f8d86a7c43bd6aa73cfc401f1cfbfdb09dc8ef039972c44b6b3b76b36d87c"
+}

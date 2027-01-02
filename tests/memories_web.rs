@@ -96,6 +96,35 @@ async fn a_memory_without_a_quotation_names_its_conversation() {
 }
 
 #[tokio::test]
+async fn a_dream_is_shown_as_a_guess_with_what_it_was_made_from_until_the_owner_edits_it() {
+    let g = garden().await;
+    let (one, two) = (add(&g, noted("The user rows.")).await, add(&g, noted("The user rises early.")).await);
+    let t = &g.a.st;
+    let dream = support::dream_in(&g.store, &t.pool, "The user has little time at dawn.", &[one, two], now()).await;
+    let page = g.page("/memories").await;
+    let links: Vec<String> = [one, two]
+        .iter()
+        .map(|id| {
+            format!(
+                "<a class=\"oc-link--data\" href=\"/memories?state=all&#38;before={}#memory-{id}\">memory {id}</a>",
+                id + 1
+            )
+        })
+        .collect();
+    let entry = item(&page, &format!("memory-{dream}"));
+    has(entry, &["Dreamt by Kuang, a guess", &format!("Dreamt from {}", links.join(", ")), "Edit", "Delete"]);
+    assert!(!item(&page, &format!("memory-{one}")).contains("Dreamt"));
+    assert_eq!(listed(&g.page("/memories?source=dream").await, "memory"), [dream.to_string()]);
+
+    g.done(&format!("/memories/{dream}/edit"), "content=The+user+has+no+time+at+dawn.").await;
+    let own = g.store.memory(dream).await.unwrap().unwrap().replaced_by.unwrap();
+    let page = g.page("/memories").await;
+    let entry = item(&page, &format!("memory-{own}"));
+    has(entry, &["Written by you", "The user has no time at dawn."]);
+    assert!(!entry.contains("a guess"), "{entry}");
+}
+
+#[tokio::test]
 async fn a_memory_from_outside_is_marked_here_and_in_the_log_with_where_it_came_from() {
     let g = garden().await;
     let (run, asked, _) = g.answered("Read the page.", "Read.").await;
@@ -680,6 +709,20 @@ async fn the_page_of_a_run_lists_the_memories_and_skills_it_was_given() {
     let page = g.page(&format!("/runs/{run}")).await;
     let given = between(&page, "id=\"given\"", "</details>");
     has(given, &["1 memory", "The user lives in &lt;Bonn&gt;.", "Deleted", &format!("#memory-{id}")]);
+
+    // Also what was expected, whatever has become of it.
+    sqlx::raw_sql(
+        "INSERT INTO forecasts (id, form, text, state, created_at) VALUES (1,
+           '{\"what\":\"message\",\"words\":[],\"weekdays\":[\"mon\"],\"from\":\"08:00:00\",\"to\":\"10:00:00\",\"text\":\"The user is <early>.\"}',
+           'x', 'dropped', '2026-01-01T00:00:00Z');
+         INSERT INTO expected (run_id, forecast_id, place, day) SELECT MAX(id), 1, 0, '2026-01-05' FROM runs",
+    )
+    .execute(&g.a.st.pool)
+    .await
+    .unwrap();
+    let page = g.page(&format!("/runs/{run}")).await;
+    let given = between(&page, "id=\"given\"", "</details>");
+    has(given, &["1 memory and 1 prediction", "The user is &lt;early&gt;.", "Expected on 2026-01-05, not certain"]);
 }
 
 #[tokio::test]

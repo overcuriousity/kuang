@@ -1,6 +1,6 @@
 //! What Kuang keeps of what it has learned.
 
-mod alike;
+pub(crate) mod alike;
 pub(crate) mod asking;
 pub mod draft;
 pub mod embed;

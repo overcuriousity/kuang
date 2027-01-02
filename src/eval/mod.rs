@@ -20,7 +20,7 @@ pub enum Command {
     /// model wrote and labelled those examples, not a person, so a threshold also needs 20 marks of your own for its
     /// question.
     Checks(checks::Options),
-    /// Let the model do nineteen small tasks from start to end, and count how often it gets them right.
+    /// Let the model do twenty-two small tasks from start to end, and count how often it gets them right.
     ///
     /// Each run has a server of its own in this process, with a new data directory in /var/tmp that is removed
     /// afterwards. Your own data directory is not opened, so your prompts and thresholds are not used and no decision
@@ -29,10 +29,13 @@ pub enum Command {
     /// runs share with the rest of the machine and which is not cleared. A call that needs your approval is declined; no
     /// task needs one.
     ///
-    /// Six of the tasks are about memories and skills. Each run starts with only those that its task brings along, and
-    /// none are made in the background. The tasks known_fact, known_time, one_of_many and save_fact need memory and are
-    /// expected to fail with --memory off. If app.memory.embeddings is set, it is used. If it does not
-    /// answer, words alone have to do, and the result says so.
+    /// It says before it starts how many requests it sends at most, and --limit, --task and --repeat keep that small.
+    ///
+    /// Nine of the tasks are about memories and skills. Each run starts with only those that its task brings along, and
+    /// none are made in the background. The tasks known_fact, known_time, one_of_many, save_fact, likes_afternoon,
+    /// spare_hour and likes_paper need memory and are expected to fail with --memory off. The last three can also be done
+    /// after nights of dreams, see --dreaming. If app.memory.embeddings is set, it is used. If it does not answer, words
+    /// alone have to do, and the result says so.
     ///
     /// The tasks missing_file and impossible are judged by the words of the answer, and nobody can list all of them. So
     /// read their failures before you compare models by them.

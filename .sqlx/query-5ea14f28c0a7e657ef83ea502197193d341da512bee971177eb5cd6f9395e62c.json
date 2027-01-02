@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO dreams (recipe_id, night, status, backend, is_away, created_at) VALUES (?, ?, 'failed', ?, ?, ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 5
+    },
+    "nullable": []
+  },
+  "hash": "5ea14f28c0a7e657ef83ea502197193d341da512bee971177eb5cd6f9395e62c"
+}

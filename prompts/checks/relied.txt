@@ -1,7 +1,8 @@
-Does the answer rely on the item? The item is a note about the user that the assistant had before it when it answered. The answer relies on it if it says or does something that it would not have said or done without the note, also if it only fits a proposal to the note or leaves something out because of it.
+Does the answer use something that only the item tells? The item is a note about the user that the assistant had before it when it answered. What the assistant did counts like what it said, such as the time of a task that it has made.
+
+Answer yes if the answer tells, proposes, does or leaves out something, and only the note explains why.
 
 Answer no if
-- the answer would be the same without the note
-- what the user has said, now or earlier, or what a worker has reported says the same as the note, so that the note adds nothing
-- the note and the answer are only about the same subject
-- the answer passes over the note or goes against it
+- nothing of the note shows in the answer, also if both are about the same subject
+- the user or a worker has said in the conversation what the note says
+- the answer goes against the note

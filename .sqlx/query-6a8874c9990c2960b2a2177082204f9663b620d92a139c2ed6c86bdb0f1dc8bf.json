@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT COALESCE(MAX(measured ->> 'judged'), 0) AS \"judged!: u32\" FROM acts\n           WHERE loop = 'dreams' AND act = 'replace' AND measured ->> 'unusable' IS NULL AND item IN (SELECT id FROM recipes WHERE phase = ?)",
+  "describe": {
+    "columns": [
+      {
+        "name": "judged!: u32",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "6a8874c9990c2960b2a2177082204f9663b620d92a139c2ed6c86bdb0f1dc8bf"
+}

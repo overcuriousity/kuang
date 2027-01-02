@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT ended_at AS \"at!: OffsetDateTime\" FROM runs r INDEXED BY runs_by_end WHERE ended_at IS NOT NULL\n             AND julianday(ended_at) >= julianday(?)\n             AND EXISTS (SELECT 1 FROM known_effects WHERE run_id = r.id AND kind = 'memory')",
+  "describe": {
+    "columns": [
+      {
+        "name": "at!: OffsetDateTime",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "ended_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "b0cb0614c772de76cba74f6433b34c6d9fb635510c192d9837bea32a2d1ffc7a"
+}

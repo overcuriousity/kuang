@@ -12,7 +12,7 @@ use oc_kit::trash::UNDO_MS;
 use oc_kit::ui::{Html, HxAttrs, Icon, Select};
 
 use super::turn::visible;
-use super::{Ctx, Id, checks, memories, owners_only, skills, tasks};
+use super::{Ctx, Id, checks, loops, memories, owners_only, skills, tasks};
 use crate::engine::prompt::shown;
 use crate::service::learned::{Logged, MergeBehind, Touched};
 use crate::state::AppState;
@@ -94,6 +94,7 @@ fn address(area: Area) -> &'static str {
         Area::Skills => "/skills",
         Area::Tasks => "/tasks",
         Area::Checks => "/checks",
+        Area::Dreams => "/loops",
     }
 }
 
@@ -116,11 +117,11 @@ pub(super) async fn log(st: &AppState, ctx: &Ctx, area: Area, from: Option<i64>)
         ChangeView {
             id: change.id,
             what: match change.undoes {
-                Some(undone) => format!("Change {undone} undone by {}", who(change.by)),
+                Some(undone) => format!("Change {undone} undone by {}", who(&change)),
                 None if change.by == Source::Update && change.what == What::Approved => {
                     "Put in use by the update".to_owned()
                 }
-                None => format!("{} by {}", done_by(&change), who(change.by)),
+                None => format!("{} by {}", done_by(&change), who(&change)),
             },
             created: shown(change.created_at, &st.settings.timezone, "%Y-%m-%d %H:%M"),
             run: change.run_id,
@@ -161,6 +162,20 @@ fn touched(items: Vec<Touched>, by: Option<i64>) -> Vec<ItemView> {
             place: Some("/checks".to_owned()),
             name: "What counts as yes".to_owned(),
             text: visible(&moved.told()),
+            before: None,
+            outside: None,
+        },
+        Touched::Recipe(id, phase, why) => ItemView {
+            place: Some(format!("/loops#recipe-{id}")),
+            name: format!("Recipe {id}, {}", phase.in_words()),
+            text: visible(&one_line(&why)),
+            before: None,
+            outside: None,
+        },
+        Touched::Forecast(id, text) => ItemView {
+            place: Some(format!("/loops#forecast-{id}")),
+            name: format!("Prediction {id}"),
+            text: visible(&one_line(&text)),
             before: None,
             outside: None,
         },
@@ -205,6 +220,7 @@ fn gone(kind: Kind, item: i64) -> String {
     match kind {
         Kind::Memory => format!("Memory {item}"),
         Kind::Task => format!("Task {item}"),
+        Kind::Recipe | Kind::Forecast => "A dream".to_owned(),
         Kind::Skill | Kind::Version | Kind::Source | Kind::Threshold => "A skill".to_owned(),
     }
 }
@@ -228,6 +244,9 @@ fn done_by(change: &Change) -> &'static str {
     match (change.what, change.area()) {
         (What::Merged, _) if change.is_contradiction => "Contradiction resolved",
         (What::Rejected, Area::Tasks) => "Paused",
+        (What::Approved, Area::Dreams) => "Expected from now on",
+        (What::Rejected, Area::Dreams) => "No longer expected",
+        (What::Added, Area::Dreams) if change.by == Source::Regulator => "Replaced",
         (What::Edited, Area::Tasks) => "Rewritten",
         (What::Rejected, Area::Skills) if change.by == Source::Regulator => "Suspended",
         (What::Added | What::Edited, Area::Skills) if change.by == Source::Regulator => "Rewritten",
@@ -236,8 +255,8 @@ fn done_by(change: &Change) -> &'static str {
     }
 }
 
-fn who(by: Source) -> &'static str {
-    match by {
+fn who(change: &Change) -> &'static str {
+    match change.by {
         Source::Owner => "you",
         Source::Chat => "Kuang in a chat",
         Source::Worker => "a worker",
@@ -245,6 +264,10 @@ fn who(by: Source) -> &'static str {
         Source::Import => "an import",
         Source::Update => "the update",
         Source::Judge => "a judge",
+        Source::Regulator if change.items.iter().any(|changed| changed.kind == Kind::Forecast) => {
+            "Kuang, by its checks"
+        }
+        Source::Regulator if change.area() == Area::Dreams => "Kuang, by what became of its dreams",
         Source::Regulator => "Kuang, by how its runs went",
     }
 }
@@ -258,7 +281,7 @@ pub(super) fn origin(source: Source) -> &'static str {
         Source::Harvest => "Found in a conversation",
         Source::Merge => "Merged from others",
         Source::Draft => "Drafted from confirmed runs",
-        Source::Dream => "From the nightly work",
+        Source::Dream => "Dreamt by Kuang, a guess",
         Source::Import => "Imported",
         Source::Update => "From the update",
         Source::Judge => "From a judge",
@@ -430,6 +453,7 @@ async fn after_undo(
         Area::Skills => skills::refused(st, ctx, status, refused).await,
         Area::Tasks => tasks::refused(st, ctx, status, refused).await,
         Area::Checks => checks::refused(st, ctx, status, refused).await,
+        Area::Dreams => loops::refused(st, ctx, status, refused).await,
     }
 }
 

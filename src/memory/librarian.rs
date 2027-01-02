@@ -20,10 +20,17 @@ use super::pairs::{PairParts, Pairs};
 use super::unjudged::{Unjudged, UnjudgedParts};
 use crate::background::looping::{Looping, guarded};
 use crate::config::Settings;
+use crate::dream::association::Association;
+use crate::dream::forecasts::{self, ForecastParts, Forecasts, IsBehind};
+use crate::dream::material::Remembered;
+use crate::dream::prediction::Prediction;
+use crate::dream::schema::Schema;
+use crate::dream::{DreamParts, Dreams, Registered};
 use crate::error::Error;
 use crate::evolution::cases::{CaseParts, Cases};
 use crate::evolution::causes::{CauseParts, Causes};
 use crate::evolution::effects::{EffectParts, Effects};
+use crate::evolution::loops::dreams::{Dreaming, DreamingParts};
 use crate::evolution::loops::judges::{AFTER_START, Judges, JudgesParts};
 use crate::evolution::loops::memories::{Memories, Sources};
 use crate::evolution::loops::skills::{Skills, SkillsParts};
@@ -163,7 +170,7 @@ pub(crate) fn kinds(settings: &Settings) -> Vec<Indexed> {
 }
 
 /// The jobs that these settings ask for. A new one is added here.
-pub(crate) fn jobs(parts: &ServiceParts) -> Vec<Box<dyn AnyJob>> {
+pub(crate) fn jobs(parts: &ServiceParts, is_behind: IsBehind) -> Vec<Box<dyn AnyJob>> {
     let ServiceParts { store, settings, embedder, .. } = parts;
     let kinds = kinds(settings);
     // First, so that the others find all of it in its place.
@@ -294,6 +301,27 @@ pub(crate) fn jobs(parts: &ServiceParts) -> Vec<Box<dyn AnyJob>> {
             timezone: settings.timezone.clone(),
         })));
     }
+    if settings.dreams() {
+        let dreaming = DreamingParts {
+            store: store.clone(),
+            backends: parts.remembering.clone(),
+            prompt: parts.prompts.dream_rewrite.clone(),
+            redactor: parts.redactor.clone(),
+            phases: phases(parts).iter().map(Registered::prompt).collect(),
+            timezone: settings.timezone.clone(),
+            seed: String::new(),
+        };
+        let parts = ForecastParts {
+            store: store.clone(),
+            owner: settings.owner.trim().to_owned(),
+            timezone: settings.timezone.clone(),
+            after_start: forecasts::AFTER_START,
+            is_behind,
+        };
+        jobs.push(boxed(Forecasts::new(parts, OffsetDateTime::now_utc())));
+        // Before the night, so that it draws by what is known.
+        jobs.push(boxed(Dreaming::new(dreaming)));
+    }
     // Last, so that nothing goes that one of the others was still about to take up.
     if settings.evolution.housekeeping {
         jobs.push(boxed(Housekeeping::new(HousekeepingParts {
@@ -316,9 +344,33 @@ pub(crate) fn jobs(parts: &ServiceParts) -> Vec<Box<dyn AnyJob>> {
                     redactor: parts.redactor.clone(),
                 })
             }),
+            dreams: settings.dreams().then(|| {
+                Dreams::new(DreamParts {
+                    store: store.clone(),
+                    backends: parts.remembering.clone(),
+                    redactor: parts.redactor.clone(),
+                    phases: phases(parts),
+                    requests: settings.evolution.dream_requests,
+                })
+            }),
         })));
     }
     jobs
+}
+
+/// The ways in which Kuang dreams. A new one is added here.
+fn phases(ServiceParts { store, settings, embedder, prompts, .. }: &ServiceParts) -> Vec<Registered> {
+    let (owner, timezone) = (settings.owner.trim().to_owned(), settings.timezone.clone());
+    let language = settings.language.clone();
+    let prediction = Prediction { store: store.clone(), owner, timezone, language };
+    let mut phases = vec![Registered::new(prediction, prompts.dream_prediction.clone())];
+    // Each of these makes memories of memories.
+    if settings.dreams_of_memories() {
+        let remembered = Remembered { store: store.clone(), embedder: embedder.clone(), seed: String::new() };
+        phases.push(Registered::new(Association::new(remembered.clone()), prompts.dream_association.clone()));
+        phases.push(Registered::new(Schema::new(remembered), prompts.dream_schema.clone()));
+    }
+    phases
 }
 
 pub struct LibrarianParts {

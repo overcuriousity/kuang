@@ -22,11 +22,14 @@ use axum::extract::connect_info::MockConnectInfo;
 use axum::http::{Request, Response, StatusCode, header};
 use kuang::checks::Decider;
 use kuang::config::{BackendConfig, Checks, LeaveOut, Provider, Settings};
+use kuang::dream::Written;
 use kuang::llm::{DecisionClient, Pool};
 use kuang::memory::librarian::{Job, LeftWaiting};
 use kuang::state::AppState;
 use kuang::store::Store;
-use kuang::store::{Added, NewFile, NewMessage, NewTask, Role, StepKind, StepStatus, TaskMode, ToolCall};
+use kuang::store::{
+    Added, DreamOf, NewFile, NewMessage, NewTask, Role, StepKind, StepStatus, TaskMode, ToolCall, Usage,
+};
 use kuang::tools::redact::Redactor;
 use oc_kit::config::OcConfig;
 use tower::ServiceExt;
@@ -68,12 +71,13 @@ pub fn settings() -> Settings {
         max_tokens: 4096,
         reasoning: false,
         images: false,
+        allowance: None,
     });
     s.roles.base.push("local".into());
     (s.memory.harvest, s.memory.merge, s.skills.draft) = (false, false, false);
     // Chance would make every test about a prompt fail now and then.
     s.evolution.leave_out = LeaveOut::NOTHING;
-    (s.evolution.cases, s.evolution.housekeeping) = (false, false);
+    (s.evolution.cases, s.evolution.housekeeping, s.evolution.dreams) = (false, false, false);
     s
 }
 
@@ -82,6 +86,25 @@ pub fn decider(settings: &Settings, language: Pool, data: &std::path::Path, stor
     let client = settings.decision.as_ref().map(DecisionClient::new).transpose().unwrap().map(Arc::new);
     let redactor = Redactor::new([path::KEY.to_owned()]);
     Arc::new(Decider::new(client, language, data, settings, store.clone(), redactor).unwrap())
+}
+
+/// Saves a memory as a dream does that was made from these.
+pub async fn dream(t: &TestStore, text: &str, from: &[i64], now: time::OffsetDateTime) -> i64 {
+    dream_in(&t.store, &t.pool, text, from, now).await
+}
+
+pub async fn dream_in(
+    store: &Store,
+    pool: &sqlx::SqlitePool,
+    text: &str,
+    from: &[i64],
+    now: time::OffsetDateTime,
+) -> i64 {
+    store.add_first_recipes(now).await.unwrap();
+    let written = Written::Memory { text: text.to_owned(), from: from.to_vec(), outside: false };
+    let of = DreamOf { night: &now.date().to_string(), recipe: 1, material: from, outside: false };
+    assert_eq!(store.save_dream(of, "test", Usage::default(), &[written], now).await.unwrap(), 1, "{text}");
+    sqlx::query_scalar("SELECT MAX(item) FROM dreamt WHERE kind = 'memory'").fetch_one(pool).await.unwrap()
 }
 
 /// Puts a memory back into the state that it had before the owner's approval in databases from before an update.

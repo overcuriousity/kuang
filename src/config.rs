@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use ipnet::IpNet;
 use oc_kit::config::{OcConfig, Secret};
@@ -9,8 +10,11 @@ use uuid::Uuid;
 
 use crate::channels::{Arrived, ChannelName, ChatKind};
 use crate::checks::has_threshold;
+use crate::dream::PhaseName;
 use crate::error::Error;
 use crate::evolution::night::Window;
+use crate::evolution::rules::MOST_DREAM_REQUESTS;
+use crate::llm::Allowance;
 use crate::tools::defs::{RECALL, SEND_FILE, TOOL_NAMES};
 
 /// Also the API token prefix.
@@ -95,6 +99,9 @@ pub struct BackendConfig {
     /// Whether its model sees images.
     #[serde(default)]
     pub images: bool,
+    /// Of `kuang eval`, which says beforehand how many requests it sends at most.
+    #[serde(skip)]
+    pub allowance: Option<Arc<Allowance>>,
 }
 
 fn base_url<'de, D: Deserializer<'de>>(from: D) -> Result<Option<Url>, D::Error> {
@@ -287,6 +294,23 @@ impl Settings {
         self.evolution.enabled && self.memory.enabled && self.decision.as_ref().is_some_and(|decision| decision.active)
     }
 
+    pub(crate) fn dreams(&self) -> bool {
+        self.evolution.enabled && self.evolution.dreams
+    }
+
+    /// Whether it also makes memories. Of use is one that an answer has relied on. If nobody is asked about that, they would
+    /// only become more and more.
+    pub(crate) fn dreams_of_memories(&self) -> bool {
+        self.dreams() && self.memory.enabled && self.looks_back()
+    }
+
+    /// What Kuang dreams of with these settings.
+    pub(crate) fn dream_phases(&self) -> Vec<PhaseName> {
+        let of_messages = self.dreams().then_some(PhaseName::Prediction);
+        let of_memories = self.dreams_of_memories().then_some([PhaseName::Association, PhaseName::Schema]);
+        of_messages.into_iter().chain(of_memories.into_iter().flatten()).collect()
+    }
+
     /// Nothing is left out for a loop that does not run: an answer without what was learned costs something.
     pub fn left_out(&self) -> LeaveOut {
         let LeaveOut { each, source } = self.evolution.leave_out;
@@ -451,6 +475,10 @@ pub struct Evolution {
     pub enabled: bool,
     /// When the housekeeping is done, by the clock of `timezone`.
     pub night: Window,
+    /// Whether the housekeeping also dreams: a model makes something new of what Kuang knows.
+    pub dreams: bool,
+    /// How many requests the dreams of one night may take.
+    pub dream_requests: u32,
     /// Only tests, and work that is itself measured, take another value.
     #[serde(skip)]
     pub leave_out: LeaveOut,
@@ -485,6 +513,8 @@ impl Default for Evolution {
         Self {
             enabled: true,
             night: Window::default(),
+            dreams: true,
+            dream_requests: 12,
             leave_out: LeaveOut { each: 0.1, source: 0.05 },
             cases: true,
             housekeeping: true,
@@ -649,6 +679,9 @@ impl Settings {
                 "app.tools names {name}, which is not a tool; use one of {}.",
                 TOOL_NAMES.join(", ")
             ));
+        }
+        if self.evolution.dream_requests > MOST_DREAM_REQUESTS {
+            return refuse(format!("Set app.evolution.dream_requests to a number from 0 to {MOST_DREAM_REQUESTS}."));
         }
         self.validate_workers()
     }
@@ -1025,6 +1058,17 @@ mod tests {
     }
 
     #[test]
+    fn memories_are_dreamt_only_if_somebody_is_asked_what_became_of_them() {
+        let mut settings = Settings::default();
+        assert!(settings.dreams_of_memories());
+        settings.checks.answers = false;
+        assert!(settings.dreams() && !settings.dreams_of_memories());
+        settings.checks.answers = true;
+        settings.memory.enabled = false;
+        assert!(!settings.dreams_of_memories());
+    }
+
+    #[test]
     fn secrets_are_all_configured_keys_and_passwords() {
         let backend = |name: &str, api_key: Option<&str>| BackendConfig {
             name: name.into(),
@@ -1036,6 +1080,7 @@ mod tests {
             max_tokens: default_max_tokens(),
             reasoning: false,
             images: false,
+            allowance: None,
         };
         let settings = Settings {
             backends: vec![backend("a", Some(" key-a\n")), backend("b", None), backend("c", Some("  "))],

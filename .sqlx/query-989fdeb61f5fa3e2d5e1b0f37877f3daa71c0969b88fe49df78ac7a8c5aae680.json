@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT EXISTS (SELECT 1 FROM json_each(?) f\n                          WHERE NOT EXISTS (SELECT 1 FROM memories WHERE id = f.value AND state = 'active')) AS \"gone!: bool\"",
+  "describe": {
+    "columns": [
+      {
+        "name": "gone!: bool",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "989fdeb61f5fa3e2d5e1b0f37877f3daa71c0969b88fe49df78ac7a8c5aae680"
+}

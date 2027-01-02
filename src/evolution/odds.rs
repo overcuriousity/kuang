@@ -1,6 +1,8 @@
 //! How certain some counts of good and bad outcomes make it that a true share lies below a line, or that one is better
 //! than another. No model is asked for any of this.
 
+use crate::tools::sha256;
+
 /// How often it went well and how often not. An outcome can count half.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Counts {
@@ -58,6 +60,12 @@ pub fn below(good: f64, bad: f64, line: f64) -> f64 {
     chance.clamp(0.0, 1.0)
 }
 
+/// How likely the next ones, so many, would all be bad, if what these counts show is known of them and no more.
+pub fn all_fail(next: u32, Counts { good, bad }: Counts) -> f64 {
+    let sum = |good: f64, bad: f64| ln_gamma(1.0 + bad) - ln_gamma(2.0 + good + bad);
+    (sum(good, bad + f64::from(next)) - sum(good, bad)).exp()
+}
+
 /// How likely at least `hits` of so many tries are if each one is a hit with this probability.
 pub fn at_least(hits: u32, tries: u32, probability: f64) -> f64 {
     match hits {
@@ -101,6 +109,41 @@ pub fn best_instead(current: Counts, others: &[Counts], certainty: f64, fewest: 
     let known = others.iter().enumerate().filter(|(_, other)| other.good + other.bad >= f64::from(fewest));
     let chances = known.map(|(place, other)| (place, better(current, *other)));
     chances.filter(|(_, chance)| *chance >= certainty).max_by(|(_, a), (_, b)| a.total_cmp(b)).map(|(place, _)| place)
+}
+
+/// Chance that gives the same again for the same seed, so that what was drawn can be looked into, and tests do not depend on
+/// luck. Not for secrets.
+#[derive(Debug, Clone)]
+pub struct Random(u64);
+
+impl Random {
+    pub fn seeded(seed: &str) -> Self {
+        Self(u64::from_str_radix(&sha256(seed.as_bytes())[..16], 16).unwrap_or_default())
+    }
+
+    /// Between 0 and 1, and neither of them. By SplitMix64.
+    pub fn share(&mut self) -> f64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mixed = (self.0 ^ (self.0 >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        let mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        (((mixed ^ (mixed >> 31)) >> 11) as f64 + 0.5) / (1_u64 << 53) as f64
+    }
+
+    /// Puts them in an order in which each can come first.
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "a share of a length is a place")]
+    pub fn shuffle<T>(&mut self, items: &mut [T]) {
+        for left in (2..=items.len()).rev() {
+            items.swap(left - 1, ((self.share() * left as f64) as usize).min(left - 1));
+        }
+    }
+
+    /// One draw from Beta(`a`, `b`).
+    pub fn beta(&mut self, a: u32, b: u32) -> f64 {
+        // A gamma distribution with a whole number is the time until so many events.
+        let mut gamma = |events: u32| (0..events).map(|_| -self.share().ln()).sum::<f64>();
+        let (good, bad) = (gamma(a), gamma(b));
+        good / (good + bad)
+    }
 }
 
 /// Mean and variance of Beta(1 + good, 1 + bad).
@@ -275,6 +318,22 @@ mod tests {
         assert!((better(poor, fine) + better(fine, poor) - 1.0).abs() < 1e-12);
         // Means of 1/3 and 2/3, each with a variance of 1/18, are one deviation apart.
         assert!((better(counts(0.0, 1.0), counts(1.0, 0.0)) - 0.841_344_7).abs() < 1e-6);
+    }
+
+    #[test]
+    fn what_is_drawn_has_the_mean_and_the_spread_of_its_counts() {
+        let mut random = Random::seeded("a");
+        for (a, b) in [(1, 1), (1, 3), (9, 5), (2, 12)] {
+            let drawn: Vec<f64> = (0..20_000).map(|_| random.beta(a, b)).collect();
+            assert!(drawn.iter().all(|share| (0.0..=1.0).contains(share)));
+            let (mean, variance) = moments(Counts { good: f64::from(a - 1), bad: f64::from(b - 1) });
+            let found = drawn.iter().sum::<f64>() / 20_000.0;
+            let spread = drawn.iter().map(|share| (share - found).powi(2)).sum::<f64>() / 20_000.0;
+            assert!(
+                (found - mean).abs() < 0.01 && (spread / variance - 1.0).abs() < 0.05,
+                "{a}, {b}: {found}, {spread}"
+            );
+        }
     }
 
     #[test]

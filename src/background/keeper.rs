@@ -155,8 +155,10 @@ impl Rounds {
         if done?.unfinished {
             return Ok(AFTER_AN_ERROR);
         }
+        let due = self.next_time().await?;
+        // Only now, because reading takes time, and what was left before that would be rested too long.
         let look = self.next_look.saturating_duration_since(Instant::now());
-        let Some(due) = self.next_time().await? else { return Ok(look) };
+        let Some(due) = due else { return Ok(look) };
         // Nothing is left of a time that has passed since, so that the next round comes at once.
         Ok(Duration::try_from(due - OffsetDateTime::now_utc()).unwrap_or_default().min(look))
     }

@@ -821,10 +821,10 @@ fn row<'a>(report: &'a Value, question: &str, judge: &str) -> &'a Value {
 async fn both_judges_are_asked_about_every_example_and_counted() {
     let home = Home::new().await;
     let report = home.json(&[]).await;
-    assert_eq!((home.language.requests().len(), home.decision.requests().len()), (424, 424));
+    assert_eq!((home.language.requests().len(), home.decision.requests().len()), (434, 434));
     assert_eq!((home.language.most_at_once(), home.decision.most_at_once()), (1, 1));
     assert_eq!(report["results"].as_array().unwrap().len(), 38);
-    assert_eq!(report["backends"], json!({"local": 424}));
+    assert_eq!(report["backends"], json!({"local": 434}));
     assert_eq!(report["decision_model"], "kev-4b");
 
     let task = row(&report, "claimed_task", "language");
@@ -846,8 +846,8 @@ async fn both_judges_are_asked_about_every_example_and_counted() {
     assert_eq!(counts(row(&report, "lasting", "language")), [12, 0, 6, 6, 0, 0, 0]);
     assert_eq!(counts(row(&report, "lasting", "decision")), [12, 0, 6, 0, 6, 0, 0]);
     // The other one always takes the first for enough, and this one always wants both.
-    assert_eq!(counts(row(&report, "relation", "language")), [24, 0, 2, 12, 0, 10, 0]);
-    assert_eq!(counts(row(&report, "relation", "decision")), [24, 0, 2, 12, 0, 10, 0]);
+    assert_eq!(counts(row(&report, "relation", "language")), [30, 0, 3, 15, 0, 12, 0]);
+    assert_eq!(counts(row(&report, "relation", "decision")), [30, 0, 3, 15, 0, 12, 0]);
     // The one lets every task go on, and the other would give each another text.
     assert_eq!(counts(row(&report, "missed_task", "language")), [12, 0, 6, 0, 6, 0, 0]);
     assert_eq!(counts(row(&report, "missed_task", "decision")), [12, 0, 3, 6, 0, 3, 0]);
@@ -864,10 +864,10 @@ async fn a_question_about_what_kuang_learns_can_be_chosen_and_has_no_threshold()
     let table = String::from_utf8(out.stdout.clone()).unwrap();
     assert!(out.status.success(), "{}", stderr(&out));
     let rows: Vec<Vec<&str>> = table.lines().map(|line| line.split_whitespace().collect()).collect();
-    assert_eq!(rows[1][..9], ["relation", "language", "24", "0", "2", "12", "0", "10", "0"]);
+    assert_eq!(rows[1][..9], ["relation", "language", "30", "0", "3", "15", "0", "12", "0"]);
     assert!(table.contains("Of relation, different counts as no and the others as yes."), "{table}");
     assert!(table.ends_with("likeliest. These questions have no thresholds.\n") && !table.contains("claim"), "{table}");
-    assert_eq!((home.language.requests().len(), home.decision.requests().len()), (24, 24));
+    assert_eq!((home.language.requests().len(), home.decision.requests().len()), (30, 30));
 
     let out = home.eval(&["--question", "relation", "--save"]).await;
     let sentence = "Only the questions of the checks have thresholds to save; leave out --save.\n";
@@ -886,10 +886,7 @@ async fn each_question_goes_to_the_model_that_the_server_asks_and_an_inactive_de
     assert!(out.status.success(), "{}", stderr(&out));
     // The nine about answers and `planted`, and the nine that are asked in the background.
     assert_eq!((home.language.requests().len(), memory.requests().len()), (10, 9));
-    assert!(
-        stderr(&out).contains("at least 10 requests to local at ")
-            && stderr(&out).contains("at least 9 requests to memory at ")
-    );
+    assert!(stderr(&out).contains("10 requests to local at ") && stderr(&out).contains("9 requests to memory at "));
     assert_eq!(home.decision.requests().len(), 19);
 }
 
@@ -907,10 +904,10 @@ async fn it_says_beforehand_how_many_requests_go_where_and_prints_a_table() {
                 are wrong than measured here.\n";
     assert!(table.contains(half), "{table}");
     assert!(
-        said.contains(&format!("Language model: at least 30 requests to local at {}.\n", host(home.language.url())))
+        said.contains(&format!("Language model: 30 requests to local at {}.\nThat can become at most 60, if some have to be made again. --limit asks about fewer examples.\n", host(home.language.url())))
     );
     assert!(
-        said.contains(&format!("Decision model: at least 30 requests to kev-4b at {}.\n", host(home.decision.url())))
+        said.contains(&format!("Decision model: at most 30 requests to kev-4b at {}.\n", host(home.decision.url())))
     );
     let rows: Vec<Vec<&str>> = table.lines().map(|line| line.split_whitespace().collect()).collect();
     assert_eq!(rows[1][..9], ["claimed_task", "language", "30", "0", "15", "15", "0", "-", "0"]);
@@ -1381,4 +1378,15 @@ async fn it_reads_a_database_that_no_server_uses() {
     let report = home.json(&["--judge", "decision", "--limit", "1"]).await;
     assert_eq!(report["results"].as_array().unwrap().len(), 19);
     assert_eq!(std::fs::read(&file).unwrap(), before);
+}
+
+#[tokio::test]
+async fn no_more_requests_are_sent_than_it_has_said() {
+    let home = Home::new().await;
+    home.language.follow(|_| (Duration::ZERO, Reply::Status(429, "0".into())));
+    let out = home.eval(&["--judge", "language", "--question", "claimed_task", "--limit", "1"]).await;
+    let said = stderr(&out);
+    assert!(said.contains("That can become at most 2, if some have to be made again."), "{said}");
+    assert!(said.contains("All 2 requests are used up."), "{said}");
+    assert_eq!((out.status.code(), home.language.requests().len()), (Some(1), 2));
 }

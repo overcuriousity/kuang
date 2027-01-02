@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT state AS \"state: ForecastState\" FROM forecasts WHERE id = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "state: ForecastState",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "forecasts",
+            "name": "state"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "456b6084b50d95f59697af62817822069aa8d733714a55d31b569d6e6d15e7c5"
+}

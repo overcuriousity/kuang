@@ -182,7 +182,7 @@ pub(super) async fn is_purged(db: &mut SqliteConnection, kind: Kind, item: i64) 
             .fetch_one(db)
             .await?
         }
-        Kind::Source | Kind::Threshold => false,
+        Kind::Source | Kind::Threshold | Kind::Recipe | Kind::Forecast => false,
     };
     Ok(purged)
 }

@@ -8,13 +8,15 @@ use serde::Serialize;
 use time::{Duration, OffsetDateTime};
 use utoipa::ToSchema;
 
+use super::dreams::Dreaming;
 use super::{Service, ServiceParts, counted};
 use crate::checks::Matter;
 use crate::engine::prompt::shown;
 use crate::error::Error;
 use crate::evolution::night::in_words;
 use crate::evolution::rules::{
-    JUDGE_FEWEST, LEFT_OUT_FEWEST, MEMORY_HARMS, SKILL_FAILS, SOURCE_DAYS, SOURCE_FEWEST, TASK_MISSED_IN_A_ROW,
+    Act, DREAM_JUDGED, JUDGE_FEWEST, LEFT_OUT_FEWEST, MEMORY_HARMS, SKILL_FAILS, SOURCE_DAYS, SOURCE_FEWEST,
+    TASK_MISSED_IN_A_ROW,
 };
 use crate::evolution::told::{question_in_words, short, told};
 use crate::store::Question;
@@ -38,13 +40,14 @@ pub struct Loops {
     pub judges: Vec<JudgeView>,
     pub cases: CasesView,
     pub night: LastNight,
+    pub dreaming: Dreaming,
     /// In which the owner reads times.
     pub timezone: String,
 }
 
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct LoopView {
-    /// `memories`, `sources`, `skills`, `tasks` or `judges`.
+    /// `memories`, `sources`, `skills`, `tasks`, `judges` or `dreams`.
     pub name: &'static str,
     /// The name in words.
     pub title: &'static str,
@@ -242,6 +245,7 @@ impl LoopView {
             Loop::Skills => ("skills", "Skills", "Succeed more often than they fail"),
             Loop::Tasks => ("tasks", "Tasks", "Each run reaches its aim"),
             Loop::Judges => ("judges", "Judges", "Decide as you would"),
+            Loop::Dreams => ("dreams", "Dreams", "Dream more of what turns out to be of use"),
         };
         Self { name, title, goal, value: None, observations: 0, measured: Vec::new(), last: None }
     }
@@ -310,6 +314,14 @@ impl Service {
             "It begins once you rate an answer with /good or /bad, or mark a check.",
             self.last_act(Loop::Judges).await?,
         );
+        let dreams = LoopView::of(
+            Loop::Dreams,
+            store.useful_dreams(since).await?,
+            DREAM_JUDGED,
+            ["dream", "turned out to be of use."],
+            "It begins once two good answers at least 12 hours apart have relied on a dream, or none has for 28 days, or a prediction was checked often enough.",
+            self.last_act(Loop::Dreams).await?,
+        );
         let mut left_out = Vec::new();
         for kind in [Learned::Memories, Learned::Skills] {
             left_out.push(LeftOutView::of(kind, store.went_without(kind, since).await?));
@@ -319,7 +331,7 @@ impl Service {
         Ok(Loops {
             on: settings.evolution.enabled,
             days: DAYS,
-            loops: vec![memories, self.sources().await?, skills, tasks, judges],
+            loops: vec![memories, self.sources().await?, skills, tasks, judges, dreams],
             left_out,
             judges: self.judges().await?,
             cases: CasesView { count, sealed },
@@ -329,6 +341,7 @@ impl Service {
                 next_at: settings.evolution.night.next(now, &settings.timezone),
                 done: night.and_then(|night| night.done),
             },
+            dreaming: self.dreaming(now).await?,
             timezone: settings.timezone.clone(),
         })
     }
@@ -398,6 +411,9 @@ impl Service {
                 Loop::Skills => Area::Skills,
                 Loop::Tasks => Area::Tasks,
                 Loop::Judges => Area::Checks,
+                // A dream that was retired is among the memories.
+                Loop::Dreams if row.act == Act::Retire => Area::Memories,
+                Loop::Dreams => Area::Dreams,
             },
         }))
     }
@@ -451,7 +467,7 @@ struct Listed<'a> {
 
 impl fmt::Display for Listed<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { loops: Loops { on, loops, left_out, judges, cases, night, .. }, timezone } = self;
+        let Self { loops: Loops { on, loops, left_out, judges, cases, night, dreaming, .. }, timezone } = self;
         if !on {
             writeln!(f, "These loops are off in the configuration.")?;
         }
@@ -476,6 +492,6 @@ impl fmt::Display for Listed<'_> {
         for line in night.lines() {
             write!(f, "\n{line}")?;
         }
-        Ok(())
+        write!(f, "\n\nDreaming: {}", dreaming.told.join("\n"))
     }
 }

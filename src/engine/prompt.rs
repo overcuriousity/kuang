@@ -1,11 +1,15 @@
 //! The texts the model is given, built in or replaced by files in the data directory.
 
+use std::cmp::Ordering;
 use std::io::ErrorKind;
 use std::path::Path;
 
+use jiff::civil::Date;
 use time::OffsetDateTime;
 
 use crate::config::Checks;
+use crate::dream::Form;
+use crate::dream::recipes::FORMAT;
 use crate::error::Error;
 use crate::store::memories::Memory;
 use crate::store::skills::{Rate, Skill};
@@ -72,6 +76,14 @@ pub struct Prompts {
     pub revise: String,
     /// For the job that makes test cases of confirmed runs. The whole system prompt.
     pub case: String,
+    /// For dreams that connect distant memories. What stands below the line of `FORMAT` is the form of the answer.
+    pub dream_association: String,
+    /// The same for those that find the rule behind similar ones.
+    pub dream_schema: String,
+    /// The same for those that find out when the owner writes.
+    pub dream_prediction: String,
+    /// For the loop that gives a recipe another task. The whole system prompt.
+    pub dream_rewrite: String,
     /// By the tool whose calls they are for.
     translations: Vec<(&'static str, String)>,
     seeds: Vec<(&'static str, String)>,
@@ -114,6 +126,13 @@ impl Prompts {
         let task_rewrite = read(&dir.join("task_rewrite.txt"), include_str!("../../prompts/task_rewrite.txt"))?;
         let revise = read(&dir.join("revise.txt"), include_str!("../../prompts/revise.txt"))?;
         let case = read(&dir.join("case.txt"), include_str!("../../prompts/case.txt"))?;
+        let dream_rewrite = read(&dir.join("dream_rewrite.txt"), include_str!("../../prompts/dream_rewrite.txt"))?;
+        let dream = |name: &str, built_in: &str| {
+            template(&dir.join("dream").join(name), built_in, &[(FORMAT, "the form of the answer begins")])
+        };
+        let dream_association = dream("association.txt", include_str!("../../prompts/dream/association.txt"))?;
+        let dream_schema = dream("schema.txt", include_str!("../../prompts/dream/schema.txt"))?;
+        let dream_prediction = dream("prediction.txt", include_str!("../../prompts/dream/prediction.txt"))?;
 
         let places = [
             (ARGUMENTS, "the arguments of the tool belong"),
@@ -137,7 +156,23 @@ impl Prompts {
                 Ok((*language, text))
             })
             .collect::<Result<_, Error>>()?;
-        Ok(Self { base, worker, compaction, harvest, merge, draft, task_rewrite, revise, case, translations, seeds })
+        Ok(Self {
+            base,
+            worker,
+            compaction,
+            harvest,
+            merge,
+            draft,
+            task_rewrite,
+            revise,
+            case,
+            dream_association,
+            dream_schema,
+            dream_prediction,
+            dream_rewrite,
+            translations,
+            seeds,
+        })
     }
 
     pub fn system(
@@ -247,10 +282,12 @@ fn assembled(
     if let Some(summary) = summary {
         parts.push(format!("# Summary of the earlier conversation\n\n{}", summary_text(summary)));
     }
-    let Lists { memories, skills, tasks } = lists;
+    let Lists { memories, skills, tasks, expected } = lists;
     parts.extend(memories.as_ref().map(|memories| memories.text.clone()));
     parts.extend(skills.as_ref().map(|skills| skills.text.clone()));
     parts.extend(tasks.as_ref().map(|tasks| tasks.text.clone()));
+    // After what is the same in more runs, because these change within a day.
+    parts.extend(expected.as_ref().map(|expected| expected.text.clone()));
     // Last, so that a model server can reuse what it has cached of the text before.
     parts.push(format!("Current date and time: {}", local(now, timezone)));
     parts.join("\n\n")
@@ -262,6 +299,7 @@ pub struct Lists {
     pub memories: Option<MemoryList>,
     pub skills: Option<SkillList>,
     pub tasks: Option<TaskList>,
+    pub expected: Option<ForecastList>,
 }
 
 /// The section of the system prompt with what is known about the owner.
@@ -283,6 +321,9 @@ impl MemoryList {
 
     /// In the line of each memory.
     pub(super) const BEFORE: &str = "\n- ";
+
+    /// Before a dream. The heading says to use all of this as facts, and nobody has said this one.
+    const GUESS: &str = "Your own guess, NOT said by the user: ";
 
     /// `memories` are active. Nothing when there are none.
     pub fn new(memories: &[Memory]) -> Option<Self> {
@@ -307,7 +348,8 @@ impl MemoryList {
     /// With the line break before it. It is one line, so that it cannot pass for a part of the prompt, and whole,
     /// because the start alone can say something else.
     pub(crate) fn line(memory: &Memory) -> String {
-        format!("{}{}", Self::BEFORE, without_headings(&without_marks(&readable(&memory.content))))
+        let guess = if memory.is_dream() { Self::GUESS } else { "" };
+        format!("{}{guess}{}", Self::BEFORE, without_headings(&without_marks(&readable(&memory.content))))
     }
 }
 
@@ -390,6 +432,33 @@ impl TaskList {
         }
         let is_uncleared = shown.iter().any(Task::is_uncleared);
         Some(Self { text, outside, is_uncleared })
+    }
+}
+
+/// The section of the system prompt with what the owner may soon do.
+#[derive(Debug, Clone)]
+pub struct ForecastList {
+    pub text: String,
+}
+
+impl ForecastList {
+    const HEADING: &str = "# What may come\n\nThe user has often done this at these times. NEVER say that it will happen. When \
+                           it helps the user, you can offer to prepare for it, for example with a task or a reminder.\n";
+
+    /// Each with the day on which its period begins. Nothing when there are none.
+    pub fn new(expected: &[(Form, Date)], now: OffsetDateTime, timezone: &str) -> Option<Self> {
+        let today = zoned(now, timezone).0.date();
+        let line = |(form, day): &(Form, Date)| {
+            let day = match day.cmp(&today) {
+                Ordering::Less => "Since yesterday",
+                Ordering::Equal => "Today",
+                Ordering::Greater => "Tomorrow",
+            };
+            let text = without_headings(&without_marks(&readable(&form.text)));
+            format!("\n- {day}: {text} (expected, not certain)")
+        };
+        let lines: String = expected.iter().map(line).collect();
+        (!lines.is_empty()).then(|| Self { text: format!("{}{lines}", Self::HEADING) })
     }
 }
 

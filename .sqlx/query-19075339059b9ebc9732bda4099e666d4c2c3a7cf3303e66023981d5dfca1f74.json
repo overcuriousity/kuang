@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO expected (run_id, forecast_id, place, day) VALUES (?, ?, ?, ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": []
+  },
+  "hash": "19075339059b9ebc9732bda4099e666d4c2c3a7cf3303e66023981d5dfca1f74"
+}

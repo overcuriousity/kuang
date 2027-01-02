@@ -14,6 +14,8 @@ use crate::evolution::night::in_words;
 struct Night {
     done: BTreeMap<String, u64>,
     left: Vec<String>,
+    #[serde(default)]
+    undreamt: Option<String>,
 }
 
 pub(super) async fn night(json: bool) -> Result<(), Error> {
@@ -31,6 +33,7 @@ impl Night {
     fn text(&self) -> String {
         let mut lines: Vec<String> =
             self.done.iter().map(|(name, count)| format!("{}: {count}", one_line(in_words(name)))).collect();
+        lines.extend(self.undreamt.as_deref().map(one_line));
         lines.push(if self.left.is_empty() {
             "Nothing is due any more.".to_owned()
         } else {

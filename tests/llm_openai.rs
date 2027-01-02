@@ -28,6 +28,7 @@ async fn ask(server: &ModelServer) -> (Result<Completion, LlmError>, Vec<String>
                 max_tokens: 4096,
                 reasoning: false,
                 images: false,
+                allowance: None,
             },
             timeouts,
         )

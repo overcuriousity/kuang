@@ -1,0 +1,33 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT r.phase AS \"phase!: PhaseName\", MAX(d.night) AS \"night!: String\"\n               FROM recipes r JOIN dreams d ON d.recipe_id = r.id WHERE NOT d.is_away GROUP BY r.phase",
+  "describe": {
+    "columns": [
+      {
+        "name": "phase!: PhaseName",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "recipes",
+            "name": "phase"
+          }
+        }
+      },
+      {
+        "name": "night!: String",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      true,
+      false
+    ]
+  },
+  "hash": "c4688f3c842816cb2a6add88c04e5c5b1410d32e0d7323c3aabe0078aa18a1b8"
+}

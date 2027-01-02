@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT k.created_at AS \"at: OffsetDateTime\" FROM tasks k INDEXED BY tasks_by_hand\n               CROSS JOIN threads t ON t.id = k.thread_id CROSS JOIN oc_users u ON u.id = t.user_id\n               WHERE k.asked_run IS NULL AND julianday(k.created_at) >= julianday(?) AND u.username = ? COLLATE NOCASE",
+  "describe": {
+    "columns": [
+      {
+        "name": "at: OffsetDateTime",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tasks",
+            "name": "created_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "663af32d9775ab73af8aa14a51fc0a042a5c0cb75bc09273e7eb9e1a456f354b"
+}

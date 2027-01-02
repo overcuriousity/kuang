@@ -158,7 +158,8 @@ impl Pairs {
     /// Those that are near and were not asked about, the nearest first, and at the end those with which a model has failed.
     async fn near(&self, night: &str) -> Result<VecDeque<Pair>, Error> {
         let PairParts { store, embedder, .. } = &self.parts;
-        let asked = store.settled_pairs(night).await?;
+        let mut asked = store.settled_pairs(night).await?;
+        asked.extend(store.dreams_with_sources().await?);
         let failed = store.failed_pairs().await?;
         let work: Box<dyn FnOnce() -> VecDeque<Pair> + Send> = match embedder {
             Some(embedder) => {

@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT night AS \"night!\" FROM dream_nights WHERE night >= ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "night!",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "dream_nights",
+            "name": "night"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "ec09428fd3b87e4260d9ce20307638e11cc3f6091352fe2c841a5fa8ad962ad3"
+}

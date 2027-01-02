@@ -12,6 +12,9 @@
   {%- if let Some((place, name)) = memory.found_in %}
   <p class="oc-secondary">From the conversation <a href="{{ place }}">{{ name }}</a></p>
   {%- endif %}
+  {%- if !memory.dreamt_from.is_empty() %}
+  <p class="oc-secondary">Dreamt from {% for (id, place) in memory.dreamt_from %}<a class="oc-link--data" href="{{ place }}">memory {{ id }}</a>{% if !loop.last %}, {% endif %}{% endfor %}</p>
+  {%- endif %}
   {%- for (id, place, text, words) in memory.instead_of %}
   <p class="kg-text oc-secondary">Instead of <a class="oc-link--data" href="{{ place }}">memory {{ id }}</a>: {{ text }}{% if let Some(words) = words %} Your words: “{{ words }}”{% endif %}</p>
   {%- endfor %}

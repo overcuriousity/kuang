@@ -1,0 +1,100 @@
+{
+  "db_name": "SQLite",
+  "query": "WITH open(dream) AS (\n             SELECT MIN(w.dream_id) FROM dreamt w INDEXED BY dreamt_open CROSS JOIN dreams d ON d.id = w.dream_id\n             CROSS JOIN recipes r ON r.id = d.recipe_id\n             WHERE w.judged_at IS NULL AND r.phase = ?1 AND julianday(d.created_at) >= julianday(?2) AND (w.kind <> 'memory'\n               OR EXISTS (SELECT 1 FROM memories WHERE id = w.item AND state <> 'replaced')\n                 AND NOT EXISTS (SELECT 1 FROM merged_from WHERE memory = w.item)))\n           SELECT r.id AS \"id!\", r.settings AS \"settings: Json<RecipeSettings>\", r.prompt, r.parent, r.why,\n                  r.state AS \"state: RecipeState\",\n                  (SELECT COUNT(*) FROM dreams d CROSS JOIN judged_dreamt w ON w.dream_id = d.id WHERE d.recipe_id = r.id\n                     AND w.useful = 1 AND d.id < COALESCE((SELECT dream FROM open), d.id + 1)) AS \"useful!: u32\",\n                  (SELECT COUNT(*) FROM dreams d CROSS JOIN judged_dreamt w ON w.dream_id = d.id WHERE d.recipe_id = r.id\n                     AND w.useful = 0 AND d.id < COALESCE((SELECT dream FROM open), d.id + 1)) AS \"useless!: u32\"\n           FROM recipes r WHERE r.phase = ?1 ORDER BY r.id",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "recipes",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "settings: Json<RecipeSettings>",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "recipes",
+            "name": "settings"
+          }
+        }
+      },
+      {
+        "name": "prompt",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "recipes",
+            "name": "prompt"
+          }
+        }
+      },
+      {
+        "name": "parent",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "recipes",
+            "name": "parent"
+          }
+        }
+      },
+      {
+        "name": "why",
+        "ordinal": 4,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "recipes",
+            "name": "why"
+          }
+        }
+      },
+      {
+        "name": "state: RecipeState",
+        "ordinal": 5,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "recipes",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "name": "useful!: u32",
+        "ordinal": 6,
+        "type_info": "Null",
+        "origin": "Expression"
+      },
+      {
+        "name": "useless!: u32",
+        "ordinal": 7,
+        "type_info": "Null",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      null,
+      false,
+      false,
+      true,
+      false,
+      false,
+      null,
+      null
+    ]
+  },
+  "hash": "25993c5c9d8ae42412b3bccaad5675908d3ac8725189a7995e58410e6c984b06"
+}

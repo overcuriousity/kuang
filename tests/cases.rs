@@ -659,6 +659,7 @@ fn case(judged: bool, expect: Value) -> Case {
         messages: vec!["/data is where it was. Sum bills.txt.".into()],
         files: vec![file("bills.txt", true), file("own.txt", false)],
         memories: Vec::new(),
+        nights: 0,
         skills: Vec::new(),
         expect: serde_json::from_value(expect).unwrap(),
         outside: false,

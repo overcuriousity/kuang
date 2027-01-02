@@ -80,6 +80,8 @@ struct MemoryView {
     /// The run that has saved it. Of one that was found later in a conversation, the run in which you said it.
     run: Option<i64>,
     replaced_by: Option<i64>,
+    /// The memories that it was made from, if its source is `dream`. Then it is a guess.
+    dreamt_from: Vec<i64>,
     #[serde(with = "time::serde::rfc3339")]
     created_at: OffsetDateTime,
 }
@@ -102,6 +104,7 @@ impl From<Memory> for MemoryView {
             quote: memory.quote,
             run: memory.run_id,
             replaced_by: memory.replaced_by,
+            dreamt_from: Vec::new(),
             created_at: memory.created_at,
         }
     }
@@ -117,7 +120,8 @@ struct MemoriesView {
 }
 
 fn views(memories: Vec<MemoryDetail>) -> Vec<MemoryView> {
-    memories.into_iter().map(|detail| detail.memory.into()).collect()
+    let view = |MemoryDetail { memory, dreamt_from, .. }| MemoryView { dreamt_from, ..memory.into() };
+    memories.into_iter().map(view).collect()
 }
 
 /// At most 20 memories, the newest first.
@@ -327,6 +331,12 @@ struct ItemView {
     version: Option<u32>,
     /// The number of a task.
     task: Option<i64>,
+    /// The number of a recipe for dreams.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recipe: Option<i64>,
+    /// The number of a prediction.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    forecast: Option<i64>,
     /// What a worker was to do for that task before a change that has rewritten it.
     before: Option<String>,
     /// A memory, the summary of a version, what a task says, how strict saving from a source is, or from which probability
@@ -362,6 +372,8 @@ impl From<Touched> for ItemView {
             skill: None,
             version: None,
             task: None,
+            recipe: None,
+            forecast: None,
             before: None,
             text: None,
             source,
@@ -378,6 +390,12 @@ impl From<Touched> for ItemView {
                 Self { text: Some(strictness.told()), ..of(Kind::Source, Some(strictness.source), false, None) }
             }
             Touched::Threshold(moved) => Self { text: Some(moved.told()), ..of(Kind::Threshold, None, false, None) },
+            Touched::Recipe(id, _, why) => {
+                Self { recipe: Some(id), text: Some(why), ..of(Kind::Recipe, None, false, None) }
+            }
+            Touched::Forecast(id, text) => {
+                Self { forecast: Some(id), text: Some(text), ..of(Kind::Forecast, Some(Source::Dream), false, None) }
+            }
             Touched::Task(task, before) => Self {
                 task: Some(task.id),
                 before,

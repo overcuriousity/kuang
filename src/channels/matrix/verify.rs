@@ -15,14 +15,16 @@ use matrix_sdk::encryption::verification::{
     AcceptSettings, CancelInfo, SasState, SasVerification, Verification as Way, VerificationRequest,
     VerificationRequestState,
 };
-use matrix_sdk::ruma::events::AnyMessageLikeEvent;
+use matrix_sdk::ruma::api::client::message::send_message_event;
 use matrix_sdk::ruma::events::key::verification::cancel::CancelCode;
 use matrix_sdk::ruma::events::key::verification::{ShortAuthenticationString, VerificationMethod};
+use matrix_sdk::ruma::events::{AnyMessageLikeEvent, AnySyncTimelineEvent, AnyToDeviceEvent};
 use matrix_sdk::ruma::serde::Raw;
-use matrix_sdk::ruma::{OwnedUserId, UserId};
+use matrix_sdk::ruma::{OwnedUserId, UserId, owned_event_id};
 use matrix_sdk::sync::RoomUpdates;
 use matrix_sdk::{Client, Room};
 use matrix_sdk_base::BaseClient;
+use matrix_sdk_base::crypto::types::requests::AnyOutgoingRequest;
 use matrix_sdk_base::crypto::{OlmMachine, Verification as OwnWay};
 use serde::Deserialize;
 use serde_json::Value;
@@ -41,6 +43,11 @@ const SHOWN: Duration = Duration::from_secs(60 * 60);
 /// The most that an answer of the owner, and that leaving off with all of them, takes.
 const ANSWER: Duration = Duration::from_secs(30);
 const LEAVE_OFF: Duration = Duration::from_secs(5);
+
+/// How the types of all events of a verification begin.
+const STEP: &str = "m.key.verification.";
+/// The kind of a message that asks for one in a room.
+const REQUEST: &str = "m.key.verification.request";
 
 const RESTARTED: &str = "Kuang had to connect to Matrix again, which has ended the verification. Start it again in your \
                          client.";
@@ -114,12 +121,18 @@ struct Sent {
     content: Value,
 }
 
+impl Sent {
+    fn is_of_verification(&self) -> bool {
+        self.kind.starts_with(STEP) || self.content["msgtype"] == REQUEST
+    }
+}
+
 impl Step {
     fn of(sent: Sent, kuang: &UserId) -> Option<Self> {
         let Sent { kind, sender, event_id, origin_server_ts, content } = sent;
         let text = |value: &Value| value.as_str().map(str::to_owned);
-        let step = kind.strip_prefix("m.key.verification.");
-        let is_request = step == Some("request") || content["msgtype"] == "m.key.verification.request";
+        let step = kind.strip_prefix(STEP);
+        let is_request = step == Some("request") || content["msgtype"] == REQUEST;
         let flow = match (&event_id, step) {
             (Some(id), _) if is_request => Some(id.clone()),
             (Some(_), Some(_)) => text(&content["m.relates_to"]["event_id"]),
@@ -167,6 +180,39 @@ fn silence(machine: &OlmMachine, person: &UserId, flow: &str) {
     }
     if let Some(OwnWay::SasV1(sas)) = machine.get_verification(person, flow) {
         drop(sas.cancel());
+    }
+}
+
+/// Takes back what the SDK is about to tell somebody else than an owner. Of two requests that come with one sync it ends
+/// both by itself, which is sooner than [`silence`], and it answers a step that it does not understand.
+async fn hush(machine: &OlmMachine, owners: &[OwnedUserId]) {
+    let outgoing = match machine.outgoing_requests().await {
+        Ok(outgoing) => outgoing,
+        Err(error) => return tracing::error!(%error, "what is about to be sent in Matrix cannot be read"),
+    };
+    let is_of_owner = |flow: &str| {
+        owners.iter().any(|owner| {
+            machine.get_verification_request(owner, flow).is_some() || machine.get_verification(owner, flow).is_some()
+        })
+    };
+    for request in outgoing {
+        let is_for_others = match request.request() {
+            AnyOutgoingRequest::ToDeviceRequest(sent) => {
+                sent.event_type.to_string().starts_with(STEP) && !sent.messages.keys().all(|who| owners.contains(who))
+            }
+            AnyOutgoingRequest::RoomMessage(sent) => {
+                let content = serde_json::to_value(&sent.content).unwrap_or_default();
+                !content["m.relates_to"]["event_id"].as_str().is_some_and(is_of_owner)
+            }
+            _ => false,
+        };
+        if is_for_others {
+            // It only takes the request off the list, whatever the answer.
+            let answer = send_message_event::v3::Response::new(owned_event_id!("$unsent"));
+            if let Err(error) = machine.mark_request_as_sent(request.request_id(), &answer).await {
+                tracing::error!(%error, "an answer to a stranger in Matrix could not be taken back");
+            }
+        }
     }
 }
 
@@ -260,6 +306,25 @@ impl Inner {
         }
     }
 
+    /// The SDK sends its own answers at the end of a sync, after these handlers and before [`Inner::verify`].
+    pub(super) fn hush_before_sending(&self, client: &Client, base: &BaseClient) {
+        let owners: Arc<[OwnedUserId]> = self.owners().collect();
+        let base = base.clone();
+        let hushed = move |sent: Result<Sent, serde_json::Error>| {
+            let (owners, base) = (owners.clone(), base.clone());
+            async move {
+                if sent.is_ok_and(|sent| sent.is_of_verification())
+                    && let Some(machine) = base.olm_machine().await.as_ref()
+                {
+                    hush(machine, &owners).await;
+                }
+            }
+        };
+        let in_a_room = hushed.clone();
+        client.add_event_handler(move |event: Raw<AnyToDeviceEvent>| hushed(event.deserialize_as_unchecked()));
+        client.add_event_handler(move |event: Raw<AnySyncTimelineEvent>| in_a_room(event.deserialize_as_unchecked()));
+    }
+
     fn owners(&self) -> impl Iterator<Item = OwnedUserId> {
         self.config.owners.iter().filter_map(|owner| UserId::parse(owner).ok())
     }
@@ -279,6 +344,10 @@ impl Inner {
             if !self.owners().any(|owner| owner == step.sender) {
                 silence(&machine, &step.sender, &step.flow);
             }
+        }
+        if !steps.is_empty() {
+            // Those of a sync for which the handlers were not called.
+            hush(&machine, &self.owners().collect::<Vec<_>>()).await;
         }
         let mut trusts = BTreeMap::new();
         // A sync that is repeated after a stop brings what an earlier session has answered. The SDK does not look at the

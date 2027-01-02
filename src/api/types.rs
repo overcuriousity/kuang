@@ -41,11 +41,14 @@ pub(super) struct NightView {
     done: BTreeMap<&'static str, u64>,
     /// What is not done yet. Empty once nothing is due any more.
     left: Vec<&'static str>,
+    /// Why Kuang has dreamt less than it could have, if it has.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    undreamt: Option<String>,
 }
 
 impl From<NightReport> for NightView {
-    fn from(NightReport { done, left }: NightReport) -> Self {
-        Self { done, left }
+    fn from(NightReport { done, left, undreamt }: NightReport) -> Self {
+        Self { done, left, undreamt }
     }
 }
 

@@ -111,6 +111,37 @@ pub(crate) fn told(row: &ActRow) -> Told {
             );
             Told { what, why }
         }
+        Loop::Dreams if *act == Act::Retire => Told {
+            what: format!("Memory {item}, which was dreamt, was retired."),
+            why: format!(
+                "No good answer has relied on it for {} days.",
+                measured["unused_days"].as_i64().unwrap_or_default()
+            ),
+        },
+        Loop::Dreams => {
+            let recipe = |name: &str| measured[name].as_i64().unwrap_or_default();
+            let (best, gone) = (recipe("best"), recipe("gone"));
+            let why = match measured["unusable"].as_i64() {
+                Some(times) => format!("Nothing of its last {times} answers could be used."),
+                None => format!(
+                    "Of what it has dreamt {} of {} was of use, and of recipe {best} {} of {}.{}",
+                    short(good),
+                    short(good + bad),
+                    short(number(measured, "best_good")),
+                    short(number(measured, "best_good") + number(measured, "best_bad")),
+                    certain(measured, "that one is better"),
+                ),
+            };
+            let phase = match measured["phase"].as_str() {
+                Some("association") => "associations",
+                Some("schema") => "rules",
+                _ => "predictions",
+            };
+            Told {
+                what: format!("For {phase}, recipe {item} took the place of recipe {gone}, made from recipe {best}."),
+                why,
+            }
+        }
         Loop::Judges => Told {
             what: format!(
                 "What counts as a yes of {} to “{}” has changed.",

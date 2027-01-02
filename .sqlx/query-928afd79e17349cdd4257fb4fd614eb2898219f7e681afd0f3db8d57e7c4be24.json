@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT f.form AS \"form: Json<Form>\", e.day FROM expected e JOIN forecasts f ON f.id = e.forecast_id\n           WHERE e.run_id = ? AND (? OR f.state = 'kept') ORDER BY e.place",
+  "describe": {
+    "columns": [
+      {
+        "name": "form: Json<Form>",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "forecasts",
+            "name": "form"
+          }
+        }
+      },
+      {
+        "name": "day",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "expected",
+            "name": "day"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "928afd79e17349cdd4257fb4fd614eb2898219f7e681afd0f3db8d57e7c4be24"
+}

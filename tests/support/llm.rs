@@ -71,6 +71,7 @@ pub fn config(name: &str, provider: Provider, url: Url) -> BackendConfig {
         max_tokens: 4096,
         reasoning: false,
         images: false,
+        allowance: None,
     }
 }
 

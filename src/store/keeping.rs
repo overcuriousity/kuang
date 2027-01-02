@@ -287,7 +287,7 @@ async fn needed(db: &mut SqliteConnection, now: OffsetDateTime) -> Result<Needed
     let last = TASK_MISSED_IN_A_ROW - 1;
     let recent = now - TRASH_RETENTION;
     let mut runs = sqlx::query_scalar!(
-        r#"WITH at_hand AS MATERIALIZED (
+        r#"WITH RECURSIVE at_hand AS MATERIALIZED (
              SELECT id AS skill, version_id AS version FROM skills WHERE purged_at IS NULL AND version_id IS NOT NULL
              -- Those that undoing a change puts in use again. One that is suspended waits for that.
              UNION SELECT s.id, CAST(c.before ->> 'version_id' AS INTEGER) FROM skills s
@@ -297,7 +297,17 @@ async fn needed(db: &mut SqliteConnection, now: OffsetDateTime) -> Result<Needed
                  AND (s.version_id IS NULL OR julianday(h.created_at) > julianday(?3))),
            tasks_at_hand AS MATERIALIZED (
              SELECT id, outside AND NOT cleared AS uncleared, content_run, prompt_run FROM tasks
-             WHERE purged_at IS NULL AND (status <> 'completed' OR julianday(ended_at) > julianday(?3)))
+             WHERE purged_at IS NULL AND (status <> 'completed' OR julianday(ended_at) > julianday(?3))),
+           -- A dream is judged by what all had in view that it comes from, as `runs_behind_dream` finds them.
+           behind_dreams(id) AS (
+             SELECT m.id FROM dreamt d CROSS JOIN memories m ON m.id = d.item
+               WHERE d.kind = 'memory' AND m.source = 'dream' AND m.purged_at IS NULL AND m.outside
+                 AND NOT EXISTS (SELECT 1 FROM cleared_memories WHERE id = m.id)
+             UNION SELECT m.id FROM behind_dreams b CROSS JOIN memories n ON n.id = b.id AND n.source IN ('dream','merge')
+               CROSS JOIN memories m ON m.replaced_by = n.id
+             UNION SELECT f.part FROM behind_dreams b CROSS JOIN merged_from f ON f.memory = b.id
+             UNION SELECT f.memory_id FROM behind_dreams b CROSS JOIN dreamt d ON d.kind = 'memory' AND d.item = b.id
+               CROSS JOIN dreamt_from f ON f.dream_id = d.dream_id AND f.is_source)
            SELECT x.run_id AS "run!: i64" FROM drafts d JOIN draft_runs x ON x.draft_id = d.id
            LEFT JOIN skill_versions v ON v.id = d.version_id LEFT JOIN skills s ON s.id = v.skill_id
            WHERE d.status = 'trying' OR s.id IS NOT NULL AND s.purged_at IS NULL AND (v.state <> 'rejected' OR EXISTS (
@@ -319,6 +329,8 @@ async fn needed(db: &mut SqliteConnection, now: OffsetDateTime) -> Result<Needed
            UNION SELECT run_id FROM memories m
              WHERE purged_at IS NULL AND outside AND run_id IS NOT NULL
                AND NOT EXISTS (SELECT 1 FROM cleared_memories WHERE id = m.id)
+           UNION SELECT m.run_id FROM behind_dreams b CROSS JOIN memories m ON m.id = b.id
+             WHERE m.outside AND m.run_id IS NOT NULL AND m.source NOT IN ('dream','merge')
            UNION SELECT content_run FROM tasks_at_hand WHERE uncleared AND content_run IS NOT NULL
            UNION SELECT prompt_run FROM tasks_at_hand WHERE uncleared AND prompt_run IS NOT NULL
            UNION SELECT CAST(j.value AS INTEGER) FROM tasks_at_hand t CROSS JOIN acts a ON a.loop = 'tasks' AND a.item = t.id

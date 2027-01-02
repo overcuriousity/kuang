@@ -52,6 +52,7 @@ const COMMON: &str = "\
     zum zur zwei zwischen \
     続け 続き 進め 願い お願 う一 一度 度お 継続 继续 繼續 请继 請繼 好的 谢谢 謝謝";
 
+#[derive(Debug, Clone, PartialEq)]
 struct Word {
     text: String,
     /// Its first four bytes. Only words that are equal in these can be alike, and most pairs are not.
@@ -81,7 +82,8 @@ impl Word {
 }
 
 /// What a run was for, or another short text, made ready to be compared.
-pub(super) struct Aim {
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Aim {
     /// All words as the index compares them.
     whole: String,
     /// The words that say what it is about, once each.
@@ -89,7 +91,7 @@ pub(super) struct Aim {
 }
 
 impl Aim {
-    pub(super) fn of(text: &str) -> Self {
+    pub(crate) fn of(text: &str) -> Self {
         static COMMONS: LazyLock<HashSet<&str>> = LazyLock::new(|| COMMON.split_whitespace().collect());
         let chars: Vec<char> = text.chars().collect();
         let words = words_at(&chars);
@@ -119,8 +121,23 @@ impl Aim {
         self.shared_with(other).is_some()
     }
 
+    /// It is about nothing that could be compared.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.telling.is_empty()
+    }
+
+    /// The words that say what it is about, once each.
+    pub(crate) fn telling(&self) -> impl Iterator<Item = &str> {
+        self.telling.iter().map(|word| word.text.as_str())
+    }
+
+    /// Whether any of its words is in the other one too, in whatever form.
+    pub(crate) fn has_word_of(&self, other: &Self) -> bool {
+        self.telling.iter().any(|word| other.telling.iter().any(|of| word.is_like(of)))
+    }
+
     /// Which part of the words of the longer one is in the other one too. Nothing if that is less than half.
-    pub(super) fn shared_with(&self, other: &Self) -> Option<f32> {
+    pub(crate) fn shared_with(&self, other: &Self) -> Option<f32> {
         let (longer, shorter) = if self.telling.len() >= other.telling.len() { (self, other) } else { (other, self) };
         let (most, fewest) = (longer.telling.len(), shorter.telling.len());
         if fewest * 2 < most || most == 0 {
@@ -131,6 +148,38 @@ impl Aim {
         let shared = longer.telling.iter().filter(is_shared).count().min(fewest);
         #[allow(clippy::cast_precision_loss)]
         (shared >= FEWEST_SHARED.min(most) && shared * 2 >= most).then_some(shared as f32 / most as f32)
+    }
+}
+
+/// Leaves out the words that more than a part of `most` of these have: in any language, "the user" is in nearly all of what
+/// is known about the user, and says nothing about what two of them have in common.
+pub(crate) struct Frequent(HashMap<[u8; 4], Vec<Word>>);
+
+impl Frequent {
+    pub(crate) fn among(aims: &[Aim], most: f64) -> Self {
+        let mut counts: HashMap<&str, (&Word, usize)> = HashMap::new();
+        for word in aims.iter().flat_map(|aim| &aim.telling) {
+            counts.entry(&word.text).or_insert((word, 0)).1 += 1;
+        }
+        let mut by_key: HashMap<[u8; 4], Vec<(&Word, usize)>> = HashMap::new();
+        for (word, count) in counts.into_values() {
+            by_key.entry(word.key).or_default().push((word, count));
+        }
+        #[expect(clippy::cast_precision_loss, reason = "there are only thousands")]
+        let is_frequent = |count: usize| count as f64 > aims.len() as f64 * most;
+        let mut frequent: HashMap<[u8; 4], Vec<Word>> = HashMap::new();
+        for (key, words) in by_key {
+            let of_all_forms =
+                |word: &Word| words.iter().filter(|(of, _)| word.is_like(of)).map(|(_, count)| count).sum();
+            let found = words.iter().filter(|(word, _)| is_frequent(of_all_forms(word)));
+            frequent.entry(key).or_default().extend(found.map(|(word, _)| Word::new(word.text.clone())));
+        }
+        Self(frequent)
+    }
+
+    pub(crate) fn take_from(&self, aim: &mut Aim) {
+        aim.telling
+            .retain(|word| self.0.get(&word.key).is_none_or(|words| words.iter().all(|of| of.text != word.text)));
     }
 }
 

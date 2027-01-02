@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE forecasts SET certainty = ? WHERE id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "18d45ad03f5fccb060bbe6882a96fd83b685f00e47ef148293653b2658b90aa9"
+}

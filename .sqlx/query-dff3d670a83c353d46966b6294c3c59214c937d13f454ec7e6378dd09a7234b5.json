@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO dream_nights (night, drawn) VALUES (?, ?)\n             ON CONFLICT (night) DO UPDATE SET drawn = excluded.drawn, place = 0, asked = 0",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "dff3d670a83c353d46966b6294c3c59214c937d13f454ec7e6378dd09a7234b5"
+}

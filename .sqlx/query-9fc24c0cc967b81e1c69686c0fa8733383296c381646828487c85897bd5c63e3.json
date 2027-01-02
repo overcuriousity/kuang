@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "WITH RECURSIVE says(id) AS (\n             SELECT ?1\n             UNION SELECT m.id FROM says s JOIN memories m ON m.replaced_by = s.id\n             WHERE m.source <> 'dream' AND EXISTS (SELECT 1 FROM changes WHERE what = 'merged' AND NOT contradiction\n                 AND id = (SELECT MAX(change_id) FROM changed WHERE kind = 'memory' AND item = m.id)))\n           SELECT NOT EXISTS (\n             SELECT 1 FROM says s JOIN memories f ON f.id = s.id LEFT JOIN runs r ON r.id = f.run_id\n             WHERE f.source NOT IN ('chat','worker','harvest') OR f.stated OR f.quote IS NOT NULL AND NOT f.outside\n               OR MIN(julianday(f.created_at), julianday(COALESCE(f.said_at, f.created_at)),\n                      julianday(COALESCE(r.created_at, f.created_at)))\n                  <= (SELECT julianday(created_at) FROM memories WHERE id = ?2)\n               OR EXISTS (SELECT 1 FROM changed x JOIN changes c ON c.id = x.change_id\n                          WHERE x.kind = 'memory' AND x.item = f.id AND c.by = 'owner' AND c.what IN ('added','approved')))\n             AS \"can!: bool\"",
+  "describe": {
+    "columns": [
+      {
+        "name": "can!: bool",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "9fc24c0cc967b81e1c69686c0fa8733383296c381646828487c85897bd5c63e3"
+}

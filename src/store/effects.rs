@@ -11,7 +11,7 @@ use super::acts::{self, Loop, NewAct};
 use super::asked::count_try;
 use super::changes::{Source, What};
 use super::judges::{false_alarms_of, rates_of};
-use super::{Asking, Store, memories};
+use super::{Asking, Store, lineage, memories};
 use crate::error::Error;
 use crate::evolution::odds::{Counts, Rates};
 use crate::evolution::rules::{MISLED_WINDOW, Measured, Rule, looks, misleads};
@@ -85,7 +85,8 @@ impl Store {
     }
 
     /// Weighs the next memory of which something new is known, and retires it if the rule holds. False if there is none.
-    /// What it was retired for before does not count again, so one that somebody has brought back has another chance.
+    /// What it was retired for before does not count again, so one that somebody has brought back has another chance. What
+    /// was dreamt of it goes with it and comes back with it.
     pub(crate) async fn weigh_memory(&self, rule: &Rule, now: OffsetDateTime) -> Result<bool, Error> {
         let mut tx = self.write().await?;
         let Some(memory) = acts::next_to_weigh(&mut tx, Loop::Memories).await? else { return Ok(false) };
@@ -96,7 +97,11 @@ impl Store {
                 let mut saved = serde_json::to_value(measured).map_err(OcError::internal)?;
                 saved["last_run"] = last_run.into();
                 let act = NewAct { of: Loop::Memories, item: Some(memory), act: rule.act, measured: &saved };
-                acts::save(&mut tx, act, Some((What::Deleted, &[retired])), now).await?;
+                let mut gone = vec![retired];
+                for dream in lineage::dreamt_of(&mut tx, &[memory]).await? {
+                    gone.extend(memories::retired(&mut tx, dream.id).await?);
+                }
+                acts::save(&mut tx, act, Some((What::Deleted, &gone)), now).await?;
                 tracing::info!(memory, "a memory that harms more often than it helps is retired");
             }
         }

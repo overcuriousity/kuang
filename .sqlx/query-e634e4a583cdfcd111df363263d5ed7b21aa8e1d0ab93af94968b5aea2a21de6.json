@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE dream_nights SET away = away + 1 WHERE night = ? RETURNING away AS \"away!: u32\"",
+  "describe": {
+    "columns": [
+      {
+        "name": "away!: u32",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "dream_nights",
+            "name": "away"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "e634e4a583cdfcd111df363263d5ed7b21aa8e1d0ab93af94968b5aea2a21de6"
+}

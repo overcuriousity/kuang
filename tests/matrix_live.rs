@@ -1184,6 +1184,44 @@ async fn a_request_of_a_stranger_or_a_guest_gets_nothing_at_all() {
     assert_eq!(all.latest[0].person, alice.id);
 }
 
+/// The SDK then ends both, and would tell that to whoever has asked.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs scripts/test-matrix.sh"]
+async fn two_requests_of_a_guest_in_one_sync_get_nothing_either() {
+    let (alice, bob) = (Person::new("alice").await, Person::new("bob").await);
+    alice.takes_new_keys().await;
+    bob.takes_new_keys().await;
+    let mut kuang = Kuang::new(&[&alice], &[&bob]).await;
+    let room = bob.room(&[&kuang.id], true, true).await;
+    bob.joined_by(&room, &kuang.id).await;
+    let answers = Arc::<AtomicUsize>::default();
+    let counting = answers.clone();
+    let of_kuang = kuang.id.clone();
+    room.add_event_handler(move |event: AnySyncMessageLikeEvent| {
+        let is_step = event.event_type().to_string().starts_with("m.key.verification");
+        counting.fetch_add(usize::from(is_step && event.sender() == of_kuang.as_str()), Ordering::SeqCst);
+        async {}
+    });
+
+    // To answer, Kuang has asked for his devices. Of one that it does not know, it would not take a request.
+    kuang.answers().await;
+    kuang.f.server.reply(Reply::Text("Hello Bob.".into()));
+    bob.say(&room, "Hello").await;
+    bob.reads("Hello Bob.").await;
+
+    kuang.stop().await;
+    let first = bob.asks(&kuang.id, false).await;
+    let second = json!({ "msgtype": "m.key.verification.request", "body": "x", "to": kuang.id,
+                         "from_device": bob.client.device_id().unwrap(), "methods": ["m.sas.v1"] });
+    room.send_raw("m.room.message", second).await.unwrap();
+    kuang.start().await;
+
+    kuang.is_verified_by(&alice).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(!first.is_ready() && !first.is_cancelled(), "{:?}", first.state());
+    assert_eq!(answers.load(Ordering::SeqCst), 0);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs scripts/test-matrix.sh"]
 async fn after_the_verification_only_signed_devices_are_answered() {

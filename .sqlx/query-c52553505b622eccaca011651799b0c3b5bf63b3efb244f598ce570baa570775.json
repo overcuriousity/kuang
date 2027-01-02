@@ -1,0 +1,86 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT id AS \"id!\", form AS \"form: Json<Form>\", state AS \"state: ForecastState\",\n                      created_at AS \"created_at: OffsetDateTime\", checked_until, certainty\n               FROM forecasts INDEXED BY forecasts_open WHERE state <> 'dropped' ORDER BY id",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "forecasts",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "form: Json<Form>",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "forecasts",
+            "name": "form"
+          }
+        }
+      },
+      {
+        "name": "state: ForecastState",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "forecasts",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "name": "created_at: OffsetDateTime",
+        "ordinal": 3,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "forecasts",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "name": "checked_until",
+        "ordinal": 4,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "forecasts",
+            "name": "checked_until"
+          }
+        }
+      },
+      {
+        "name": "certainty",
+        "ordinal": 5,
+        "type_info": "Float",
+        "origin": {
+          "Table": {
+            "table": "forecasts",
+            "name": "certainty"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "c52553505b622eccaca011651799b0c3b5bf63b3efb244f598ce570baa570775"
+}

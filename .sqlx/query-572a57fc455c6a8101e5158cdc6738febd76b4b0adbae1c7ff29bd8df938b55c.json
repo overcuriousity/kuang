@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT form AS \"form: Json<Form>\" FROM forecasts INDEXED BY forecasts_dropped\n               WHERE dropped_at IS NOT NULL AND julianday(dropped_at) >= julianday(?) ORDER BY julianday(dropped_at) DESC",
+  "describe": {
+    "columns": [
+      {
+        "name": "form: Json<Form>",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "forecasts",
+            "name": "form"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "572a57fc455c6a8101e5158cdc6738febd76b4b0adbae1c7ff29bd8df938b55c"
+}

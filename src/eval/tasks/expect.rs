@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
 use crate::background::schedule::Schedule;
+use crate::dream::material::FEWEST_MEMORIES;
 use crate::engine::prompt::zoned;
 use crate::error::Error;
 use crate::memory::valid;
@@ -40,6 +41,9 @@ pub struct Spec {
     /// Active before the first message. `memory_saved` and `memory_not_active` do not count them.
     #[serde(default)]
     pub memories: Vec<Remembered>,
+    /// After so many nights in which Kuang dreams of its memories, if it dreams at all.
+    #[serde(default)]
+    pub nights: u32,
     /// In use before the first message, as written by the owner.
     #[serde(default)]
     pub skills: Vec<Procedure>,
@@ -290,6 +294,9 @@ impl Spec {
             if self.memories[..index].iter().any(same) {
                 return Some(format!("has two memories that say {content:?}"));
             }
+        }
+        if self.nights > 0 && self.memories.len() < FEWEST_MEMORIES {
+            return Some(format!("has nights, but fewer than {FEWEST_MEMORIES} memories to dream of"));
         }
         for (index, Procedure { name, summary, documentation }) in self.skills.iter().enumerate() {
             if let Err(why) = valid::skill(name, summary, documentation) {

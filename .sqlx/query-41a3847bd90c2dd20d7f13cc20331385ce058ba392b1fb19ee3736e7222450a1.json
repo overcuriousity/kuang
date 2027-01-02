@@ -1,0 +1,28 @@
+{
+  "db_name": "SQLite",
+  "query": "WITH RECURSIVE\n                 written(memory, dream) AS (\n                   SELECT item, dream_id FROM dreamt WHERE kind = 'memory'\n                   UNION SELECT n.id, w.dream FROM written w JOIN memories m ON m.id = w.memory\n                   JOIN memories n ON n.id = m.replaced_by AND n.source = 'dream'),\n                 source(memory, dream) AS (\n                   SELECT memory_id, dream_id FROM dreamt_from WHERE is_source\n                   UNION SELECT m.replaced_by, s.dream FROM source s CROSS JOIN memories m ON m.id = s.memory\n                   WHERE m.replaced_by IS NOT NULL\n                   -- These are there again once the merge was undone.\n                   UNION SELECT f.part, s.dream FROM source s CROSS JOIN merged_from f ON f.memory = s.memory)\n               SELECT DISTINCT MIN(w.memory, s.memory) AS \"one!: i64\", MAX(w.memory, s.memory) AS \"other!: i64\"\n               FROM written w JOIN source s ON s.dream = w.dream\n               JOIN memories a ON a.id = w.memory JOIN memories b ON b.id = s.memory\n               WHERE a.state = 'active' AND b.state = 'active' AND a.id <> b.id",
+  "describe": {
+    "columns": [
+      {
+        "name": "one!: i64",
+        "ordinal": 0,
+        "type_info": "Null",
+        "origin": "Expression"
+      },
+      {
+        "name": "other!: i64",
+        "ordinal": 1,
+        "type_info": "Null",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "41a3847bd90c2dd20d7f13cc20331385ce058ba392b1fb19ee3736e7222450a1"
+}

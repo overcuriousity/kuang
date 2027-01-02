@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT phase AS \"phase: PhaseName\", why FROM recipes WHERE id = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "phase: PhaseName",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "recipes",
+            "name": "phase"
+          }
+        }
+      },
+      {
+        "name": "why",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "recipes",
+            "name": "why"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "1dc300fa61a3ecbff7e040c504d191438a52b9cac9683ced0590cbd611ef4a8b"
+}

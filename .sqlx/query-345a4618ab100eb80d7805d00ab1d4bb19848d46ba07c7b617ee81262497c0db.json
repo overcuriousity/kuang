@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE forecasts SET state = ?, dropped_at = ? WHERE id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "345a4618ab100eb80d7805d00ab1d4bb19848d46ba07c7b617ee81262497c0db"
+}

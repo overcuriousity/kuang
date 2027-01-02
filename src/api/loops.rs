@@ -73,7 +73,7 @@ impl From<Thing> for ThingView {
 }
 
 /// What each loop by which Kuang gets better is for, what it has measured, and what it did last, with how often each judge is
-/// right, the number of test cases, and the night.
+/// right, the number of test cases, the night, and what Kuang dreams and expects.
 #[utoipa::path(get, path = "/loops", responses((status = 200, body = Loops), (status = 403, body = ErrorBody)))]
 async fn loops(ApiUser(user): ApiUser, State(st): State<AppState>) -> Answer<Loops> {
     Ok(Json(st.service.loops(&user).await?))

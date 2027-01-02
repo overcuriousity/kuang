@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT DISTINCT f.memory_id AS \"memory!\" FROM recipes r CROSS JOIN dreams d ON d.recipe_id = r.id\n               CROSS JOIN dreamt_from f ON f.dream_id = d.id WHERE d.night > ? AND r.phase = ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "memory!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "dreamt_from",
+            "name": "memory_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "7a45b5daf1f337c6b0caeb853f18d516d6df6cfa821a745ce07da14592a211fe"
+}

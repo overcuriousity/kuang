@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO forecasts (form, text, state, created_at) VALUES (?, ?, 'checking', ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "ae61f844365f0ceb0f2b156067d255f1eb5f2dc52fbcb5b5853985f6722c5c6c"
+}

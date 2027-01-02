@@ -32,6 +32,7 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 const NOW: OffsetDateTime = datetime!(2026-12-10 12:00 UTC);
+const HOUR: Duration = Duration::HOUR;
 /// Longer than any pause between tries.
 const PAUSE: Duration = Duration::minutes(10);
 const MODEL: &str = "embeddinggemma-300m";
@@ -341,6 +342,291 @@ async fn of_two_that_contradict_each_other_one_takes_the_place_of_the_other() {
         assert!(!b.t.store.changes(1, None).await.unwrap()[0].is_contradiction);
         assert_eq!(b.finish().await, 0);
     }
+}
+
+// Dreams
+
+#[tokio::test]
+async fn a_dream_gives_way_to_what_no_dream_has_written_if_only_one_of_the_two_can_stay() {
+    for relation in [Relation::FirstSaysAll, Relation::SecondSaysAll, Relation::Contradict] {
+        for (dream_first, outside) in [(true, false), (false, false), (true, true)] {
+            let b = bench().await;
+            let known = b.add_without_vector(NewMemory { outside, ..noted(DOG) }).await;
+            let dream = support::dream(&b.t, BELLO, &[], NOW + Duration::DAY).await;
+            let (one, other) = if dream_first { (dream, known) } else { (known, dream) };
+            assert!(b.t.store.merge(one, other, &relation, None, &[], NOW).await.unwrap());
+            assert_eq!(b.states().await, [Active, Replaced], "{relation:?} {dream_first}");
+            assert_eq!(b.memory(dream).await.replaced_by, Some(known));
+            assert!(matches!(b.undo(b.last_change().await).await, Undone::Done(_)));
+            assert_eq!(b.states().await, [Active, Active]);
+        }
+    }
+}
+
+/// Or what Kuang has dreamt last night would make an old fact the later one of two that contradict each other.
+#[tokio::test]
+async fn a_dream_does_not_say_when_the_owner_has_said_something() {
+    let b = bench().await;
+    let at = async |memory: NewMemory, days: i32| match b.t.store.add_memory(memory, NOW + Duration::DAY * days).await {
+        Ok(Added::New(memory)) => memory.id,
+        other => panic!("{other:?}"),
+    };
+    let (old, new) = (at(noted("Lives in Bonn."), 0).await, at(noted("Lives in Kiel."), 1).await);
+    let dream = support::dream(&b.t, "Likes living in Bonn.", &[], NOW + Duration::DAY * 2).await;
+    assert!(b.t.store.merge(old, dream, &Relation::FirstSaysAll, None, &[], NOW).await.unwrap());
+    assert!(b.t.store.merge(old, new, &Relation::Contradict, None, &[], NOW).await.unwrap());
+    assert_eq!((b.memory(old).await.state, b.memory(new).await.state), (Replaced, Active));
+}
+
+#[tokio::test]
+async fn what_is_made_of_two_dreams_is_a_dream_of_all_that_they_were_made_from() {
+    let b = bench().await;
+    let source = b.add(NewMemory { outside: true, ..noted(DOG) }, NORTH).await;
+    let one = support::dream(&b.t, BELLO, &[source], NOW).await;
+    let other = support::dream(&b.t, OWNED, &[], NOW).await;
+    sqlx::query("UPDATE memories SET outside = 1 WHERE id = ?").bind(one).execute(&b.t.pool).await.unwrap();
+    b.clear(one).await;
+    assert!(b.t.store.merge(one, other, &Relation::BothNeeded(BOTH.into()), None, &[], NOW).await.unwrap());
+    let merged = all(&b.t.store).await.pop().unwrap();
+    assert_eq!((merged.source, merged.stated, merged.outside), (Source::Dream, false, true));
+    let sql = "SELECT COUNT(*) FROM dreamt WHERE kind = 'memory' AND item = ?";
+    let count: i64 = sqlx::query_scalar(sql).bind(merged.id).fetch_one(&b.t.pool).await.unwrap();
+    assert_eq!(count, 1);
+    // It is not asked about beside what one of the two was made from.
+    b.vector(merged.id, NORTH).await;
+    assert_eq!(b.finish().await, 0);
+}
+
+#[tokio::test]
+async fn by_day_a_dream_is_compared_with_the_nearest_one_that_it_was_not_made_from() {
+    let b = bench().await;
+    let source = b.add(noted(DOG), NORTH).await;
+    let changed = b.add_without_vector(noted("The user has a dog.")).await;
+    let other = b.add(noted("The user likes cats."), NEARLY_NORTH).await;
+    b.server.reply(answer("different"));
+    assert_eq!(b.finish().await, 1);
+    let dream = support::dream(&b.t, BELLO, &[changed], NOW).await;
+    // What has taken the place of a source counts as that.
+    assert!(b.t.store.merge(source, changed, &Relation::FirstSaysAll, None, &[], NOW).await.unwrap());
+    b.vector(dream, NORTH).await;
+    b.server.reply(answer("first_says_all"));
+    assert_eq!(b.finish().await, 1);
+    assert_eq!(b.decisions().await[1], ("first_says_all".to_owned(), other, dream));
+    assert_eq!((b.memory(source).await.state, b.memory(other).await.state), (Active, Active));
+    assert_eq!((b.memory(dream).await.state, b.memory(dream).await.replaced_by), (Replaced, Some(other)));
+}
+
+#[tokio::test]
+async fn what_the_owner_says_takes_the_place_of_a_dream_that_says_the_same() {
+    let b = bench().await;
+    let dream = support::dream(&b.t, BELLO, &[], NOW).await;
+    // A model that repeats the dream makes it no fact.
+    let repeated = NewMemory { source: Source::Chat, quote: None, ..noted(BELLO) };
+    assert!(matches!(b.t.store.add_memory(repeated, NOW).await.unwrap(), Added::Known(known) if known.id == dream));
+    let Added::New(said) = b.t.store.add_memory(stated(BELLO), NOW).await.unwrap() else { panic!() };
+    assert!(said.stated && !b.memory(dream).await.stated);
+    assert_eq!((b.memory(dream).await.state, b.memory(dream).await.replaced_by), (Replaced, Some(said.id)));
+    assert!(matches!(b.undo(b.last_change().await).await, Undone::Done(_)));
+    assert_eq!(b.states().await, [Active, Deleted]);
+
+    // Also by saving it on the page without another word.
+    let Added::New(own) = b.t.store.edit_memory(dream, BELLO, NOW).await.unwrap().unwrap() else { panic!() };
+    assert_eq!((own.source, own.stated), (Source::Owner, true));
+    assert_eq!(b.memory(dream).await.replaced_by, Some(own.id));
+    let other = support::dream(&b.t, "The user walks a dog each day.", &[], NOW).await;
+    let edited = b.t.store.edit_memory(own.id, "The user walks a dog each day.", NOW).await.unwrap();
+    assert!(matches!(edited, Some(Added::New(_))));
+    assert_eq!(b.memory(other).await.state, Replaced);
+}
+
+/// The harvest never says that something is stated, because the words are the owner's and the fact is a model's.
+#[tokio::test]
+async fn a_dream_gives_way_to_a_fact_with_the_words_of_the_owner_and_one_that_is_gone_is_in_no_way() {
+    for is_gone in [false, true] {
+        let b = bench().await;
+        let dream = support::dream(&b.t, BELLO, &[], NOW).await;
+        if is_gone {
+            b.t.store.delete_memory(dream).await.unwrap();
+        }
+        // Not if that may be what a page wants.
+        let marked = NewMemory { outside: true, ..noted(BELLO) };
+        assert!(matches!(b.t.store.add_memory(marked, NOW).await.unwrap(), Added::Known(known) if known.id == dream));
+        let Added::New(said) = b.t.store.add_memory(noted(BELLO), NOW).await.unwrap() else { panic!("{is_gone}") };
+        assert_eq!((said.source, said.quote.is_some()), (Source::Harvest, true));
+        assert_eq!(b.memory(dream).await.state, if is_gone { Deleted } else { Replaced });
+    }
+}
+
+/// The model has the dreams in its prompt, so what it saves without a quotation can be one of them once more.
+#[tokio::test]
+async fn what_repeats_a_dream_without_the_words_of_the_owner_is_known_as_a_guess() {
+    for (dreamt, repeated) in [
+        ("The user has little time in the morning.", "User has  little time in morning"),
+        ("User drinks tea at the office.", "The user drinks tea, at an office."),
+        ("Der Nutzer wandert gern mit dem Hund.", "Nutzer wandert gern mit einem Hund"),
+    ] {
+        for source in [Source::Chat, Source::Harvest, Source::Worker] {
+            let b = bench().await;
+            let dream = support::dream(&b.t, dreamt, &[], NOW).await;
+            let unquoted = NewMemory { source, quote: None, ..noted(repeated) };
+            let added = b.t.store.add_memory(unquoted.clone(), NOW + HOUR).await.unwrap();
+            assert!(matches!(added, Added::Known(known) if known.id == dream), "{repeated} {source:?}");
+            assert_eq!(b.states().await, [Active]);
+            // With the words of the owner it is a fact, and so is what was known before the dream.
+            let quoted = NewMemory { quote: Some("My words".into()), ..unquoted.clone() };
+            let Added::New(quoted) = b.t.store.add_memory(quoted, NOW + HOUR).await.unwrap() else { panic!() };
+            assert_eq!(quoted.source, source);
+            let b = bench().await;
+            support::dream(&b.t, dreamt, &[], NOW).await;
+            let Added::New(before) = b.t.store.add_memory(unquoted, NOW - HOUR).await.unwrap() else { panic!() };
+            assert_eq!(before.source, source);
+        }
+    }
+}
+
+/// A single word can make it another fact, and only a judge can tell.
+#[tokio::test]
+async fn what_differs_from_a_dream_in_any_word_that_says_something_is_a_new_fact() {
+    for (dreamt, said) in [
+        ("The user likes tea.", "The user likes coffee."),
+        ("The user lives in Bonn.", "The user lives in Berlin."),
+        ("The user is allergic to nuts.", "The user is not allergic to nuts."),
+        ("The user isn't allergic to nuts.", "The user is allergic to nuts."),
+        ("The user flies from Bonn to Kiel.", "The user flies from Kiel to Bonn."),
+        ("The user flies to Bonn in May.", "The user flies from Bonn in May."),
+        ("The user gets up at 6 each day.", "The user gets up at 7 each day."),
+        ("It is -5 degrees in the cellar.", "It is 5 degrees in the cellar."),
+        ("The user drinks .5 litres of milk.", "The user drinks 5 litres of milk."),
+        ("The user writes programs in C.", "The user writes programs in C++."),
+        ("The user has the blood group A.", "The user has the blood group."),
+        ("The plants of the user die.", "The plants of the user."),
+        ("Der Nutzer isst Fleisch.", "Der Nutzer isst kein Fleisch."),
+        ("Das Haus ist schon fertig.", "Das Haus ist schön fertig."),
+        ("L'utilisateur mange du porc.", "L'utilisateur ne mange pas du porc."),
+        ("用户喜欢喝绿茶和咖啡。", "用户不喜欢喝绿茶和咖啡。"),
+    ] {
+        let b = bench().await;
+        let dream = support::dream(&b.t, dreamt, &[], NOW).await;
+        let said = NewMemory { source: Source::Chat, quote: None, ..noted(said) };
+        let Added::New(fact) = b.t.store.add_memory(said, NOW + HOUR).await.unwrap() else { panic!("{dreamt}") };
+        assert_eq!((fact.source, b.memory(dream).await.state), (Source::Chat, Active), "{dreamt}");
+        let sql = "SELECT COUNT(*) FROM dreamt WHERE kind = 'memory' AND item = ?";
+        let count: i64 = sqlx::query_scalar(sql).bind(fact.id).fetch_one(&b.t.pool).await.unwrap();
+        assert_eq!(count, 0, "{dreamt}");
+    }
+}
+
+/// Or what the owner has told of themselves would be lost in a guess that does not have it.
+#[tokio::test]
+async fn beside_a_later_fact_a_dream_stays_only_if_it_says_all_of_it() {
+    for source in [Source::Chat, Source::Harvest, Source::Worker] {
+        for (relation, expected) in [
+            (Relation::FirstSaysAll, [Active, Replaced]),
+            (Relation::SecondSaysAll, [Replaced, Active]),
+            (Relation::BothNeeded(BOTH.into()), [Active, Active]),
+            (Relation::Contradict, [Active, Replaced]),
+        ] {
+            for is_dream_first in [false, true] {
+                let b = bench().await;
+                let dream = support::dream(&b.t, BELLO, &[], NOW).await;
+                let fact = NewMemory { source, quote: None, ..noted(DOG) };
+                let Added::New(fact) = b.t.store.add_memory(fact, NOW + HOUR).await.unwrap() else { panic!() };
+                let (first, second) = if is_dream_first { (dream, fact.id) } else { (fact.id, dream) };
+                let merged = b.t.store.merge(first, second, &relation, None, &[], NOW + HOUR).await.unwrap();
+                assert_eq!(merged, expected != [Active, Active]);
+                let states = [b.memory(first).await.state, b.memory(second).await.state];
+                // The opposite of a dream does not repeat it, whichever comes first.
+                let is_turned = is_dream_first && relation == Relation::Contradict;
+                let expected = if is_turned { [Replaced, Active] } else { expected };
+                assert_eq!(states, expected, "{source:?} {relation:?} {is_dream_first}");
+            }
+        }
+    }
+}
+
+/// By day too, and no model is asked for a sentence that nobody would take.
+#[tokio::test]
+async fn a_dream_and_a_later_fact_that_are_both_needed_both_stay() {
+    let b = bench().await;
+    let dream = support::dream(&b.t, BELLO, &[], NOW).await;
+    b.vector(dream, NORTH).await;
+    assert_eq!(b.finish().await, 0);
+    let fact = NewMemory { source: Source::Chat, quote: None, ..noted(DOG) };
+    let Added::New(fact) = b.t.store.add_memory(fact, NOW + HOUR).await.unwrap() else { panic!() };
+    b.vector(fact.id, NEARLY_NORTH).await;
+    b.server.reply(answer("both_needed"));
+    assert_eq!(b.finish().await, 1);
+    assert_eq!(b.states().await, [Active, Active]);
+    assert_eq!(b.server.requests().len(), 1);
+    assert_eq!(b.finish().await, 0, "they are not asked about again");
+}
+
+/// The dream then has something to say that nobody has said, and nothing of what was said goes.
+#[tokio::test]
+async fn a_dream_and_what_was_said_before_it_both_stay_if_both_are_needed() {
+    let b = bench().await;
+    let Added::New(fact) = b.t.store.add_memory(noted(DOG), NOW).await.unwrap() else { panic!() };
+    let dream = support::dream(&b.t, BELLO, &[], NOW + HOUR).await;
+    let both = Relation::BothNeeded(BOTH.into());
+    assert!(!b.t.store.merge(fact.id, dream, &both, None, &[], NOW + HOUR).await.unwrap());
+    assert_eq!(b.states().await, [Active, Active]);
+}
+
+/// What was first said before the dream cannot have been taken from it, also if it was said again since.
+#[tokio::test]
+async fn a_fact_from_before_a_dream_never_gives_way_to_it() {
+    let b = bench().await;
+    let unquoted = |content: &str| NewMemory { source: Source::Chat, quote: None, ..noted(content) };
+    let add = async |memory: NewMemory, at: OffsetDateTime| match b.t.store.add_memory(memory, at).await.unwrap() {
+        Added::New(memory) | Added::Known(memory) => memory.id,
+    };
+    let wins = async |fact: i64| {
+        let dream = support::dream(&b.t, &format!("Dreamt beside number {fact}."), &[], NOW).await;
+        assert!(b.t.store.merge(dream, fact, &Relation::FirstSaysAll, None, &[], NOW + HOUR * 3).await.unwrap());
+        assert_eq!((b.memory(fact).await.state, b.memory(dream).await.replaced_by), (Active, Some(fact)));
+    };
+    let fact = add(unquoted(DOG), NOW - HOUR).await;
+    assert_eq!(add(unquoted(DOG), NOW + HOUR).await, fact);
+    wins(fact).await;
+
+    // Read by the harvest after the dream, but said before it.
+    let harvested = add(NewMemory { source: Source::Harvest, ..unquoted(OWNED) }, NOW + HOUR).await;
+    let user = support::add_user(&b.t.pool, "ada").await;
+    let run = support::worker_run(&b.t.pool, user, "x", "done").await;
+    for (sql, id) in [
+        ("UPDATE runs SET created_at = '2026-12-10T09:00:00Z' WHERE id = ?", run),
+        (
+            "UPDATE memories SET run_id = (SELECT MAX(id) FROM runs), said_at = '2026-12-10T14:00:00Z' WHERE id = ?",
+            harvested,
+        ),
+    ] {
+        sqlx::query(sql).bind(id).execute(&b.t.pool).await.unwrap();
+    }
+    wins(harvested).await;
+
+    // It stands for what was said before.
+    let old = add(unquoted("The user mends clocks."), NOW - HOUR).await;
+    let new = add(unquoted("The user mends old clocks at home."), NOW + HOUR).await;
+    assert!(b.t.store.merge(old, new, &Relation::SecondSaysAll, None, &[], NOW + HOUR).await.unwrap());
+    wins(new).await;
+
+    // The owner has said it since, in words that the harvest has found.
+    let later = add(unquoted("The user paints at night."), NOW + HOUR).await;
+    let quoted = NewMemory { source: Source::Harvest, ..noted("The user paints at night.") };
+    assert_eq!(add(quoted, NOW + HOUR * 2).await, later);
+    assert_eq!(b.memory(later).await.quote.as_deref(), Some("My words: The user paints at night."));
+    assert!(!b.memory(later).await.stated);
+    wins(later).await;
+}
+
+/// The words of a page are not those of the owner.
+#[tokio::test]
+async fn a_known_fact_gets_no_quotation_that_came_with_something_from_outside() {
+    let b = bench().await;
+    let unquoted = NewMemory { source: Source::Chat, quote: None, ..noted(DOG) };
+    b.t.store.add_memory(unquoted, NOW).await.unwrap();
+    b.t.store.add_memory(NewMemory { outside: true, ..noted(DOG) }, NOW).await.unwrap();
+    assert_eq!(b.memory(1).await.quote, None);
 }
 
 /// Or a web page could take from the owner what they have said, by saying the opposite.

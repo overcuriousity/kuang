@@ -29,7 +29,7 @@ const SAME: u32 = 8;
 
 /// In each part, what is held after so many of the things that it is about have been dealt with. What only looks at files
 /// writes nothing of its own, so there it is the note that the part is done.
-const PARTS: [(&str, &str, &str, u32); 14] = [
+const PARTS: [(&str, &str, &str, u32); 15] = [
     ("questions", LEAVES, "", 1),
     ("runs", "UPDATE OF emptied_at ON runs", "(SELECT COUNT(*) FROM runs WHERE emptied_at IS NOT NULL) =", 100),
     ("checks", "DELETE ON checks", "121 - (SELECT COUNT(*) FROM checks) =", 100),
@@ -49,6 +49,8 @@ const PARTS: [(&str, &str, &str, u32); 14] = [
     ("contents", LEAVES, "", 1),
     ("notes", LEAVES, "", 1),
     ("pairs", "INSERT ON decisions", "(SELECT COUNT(*) FROM decisions WHERE question = 'relation') =", SAME),
+    // The end of the night. What a dream leaves when it is cut off is in `tests/dreams.rs`.
+    ("dreams", "UPDATE OF ended_at ON nights", "NEW.job = 'dreams' AND 1 +", 1),
 ];
 const LEAVES: &str = "UPDATE OF job ON nights";
 

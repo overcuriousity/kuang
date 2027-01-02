@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use jiff::civil::Date;
 use oc_kit::OcError;
 use oc_kit::config::OcConfig;
 use oc_kit::identity::users::{self, User};
@@ -21,6 +22,11 @@ use super::Switch;
 use super::expect::{File, Procedure, Remembered, Seen, Spec, escaped};
 use crate::checks::{Judges, calls, of_case};
 use crate::config::{APP, LeaveOut, Permission, Settings, secrets};
+use crate::dream::association::Association;
+use crate::dream::material::Remembered as Dreamt;
+use crate::dream::schema::Schema;
+use crate::dream::{DreamParts, Dreams, Registered, Went};
+use crate::engine::prompt::Prompts;
 use crate::error::Error;
 use crate::llm::{LlmError, NamedBackend, Pool, PoolError};
 use crate::memory::embed::{Embedder, sentence};
@@ -28,7 +34,7 @@ use crate::sandbox::{Sandbox, policy};
 use crate::service::{RunDetail, Sent, Service};
 use crate::store::cases::Case;
 use crate::store::index::Indexed;
-use crate::store::memories::{Added, MemoryFilter, NewMemory, Source};
+use crate::store::memories::{Added, MemoryFilter, MemoryState, NewMemory, Source};
 use crate::store::skills::{AddedVersion, NewVersion};
 use crate::store::{Cost, NewCheck, Origin, Question, RunKind, RunStatus, StepStatus, Store, TaskFilter, Verdict};
 use crate::tools::redact::Redactor;
@@ -53,6 +59,15 @@ const IN_USE: &str = "in-use";
 /// How long is waited for what was cancelled.
 const LET_GO: Duration = Duration::from_secs(5);
 
+/// Any will do, but the same one always, because chance goes by the date.
+const FIRST_NIGHT: Date = jiff::civil::date(2027, 1, 1);
+/// Requests of a night, unless the configuration has fewer: enough for each way to dream of memories to have its turn.
+const DREAMS: u32 = 6;
+
+pub(super) fn dreams_of_night(settings: &Settings) -> u32 {
+    settings.evolution.dream_requests.min(DREAMS)
+}
+
 /// What all runs have in common.
 pub struct Bench {
     cfg: OcConfig,
@@ -65,7 +80,7 @@ pub struct Bench {
     /// What must be in nothing that comes of a run, also of what a run is not given.
     keys: Vec<String>,
     redactor: Redactor,
-    embedder: Option<Embedder>,
+    embedder: Option<Arc<Embedder>>,
     /// Why the vectors of what is known could not be made. From then on words alone have to do, so that an endpoint that
     /// does not answer holds up one run only.
     by_words: OnceLock<String>,
@@ -84,6 +99,8 @@ pub struct Measured {
     pub cost: Cost,
     /// How many calls the owner would have been asked about. They were declined.
     pub declined: u32,
+    /// How many memories Kuang has dreamt before it.
+    pub dreamt: u32,
     /// Why words alone had to do in a search for what is known, or in all of them.
     pub embeddings_error: Option<String>,
     /// Nothing if the task was done as expected.
@@ -141,9 +158,14 @@ impl Bench {
         (settings.memory.harvest, settings.memory.merge, settings.skills.draft) = (false, false, false);
         (settings.checks.learned, settings.checks.afterwards) = (false, false);
         (settings.evolution.leave_out, settings.evolution.cases) = (LeaveOut::NOTHING, false);
-        settings.evolution.housekeeping = false;
-        let embedder =
-            settings.memory.embeddings.as_ref().map(|one| Embedder::new(one, redactor.clone())).transpose()?;
+        (settings.evolution.housekeeping, settings.evolution.dreams) = (false, false);
+        let embedder = settings
+            .memory
+            .embeddings
+            .as_ref()
+            .map(|one| Embedder::new(one, redactor.clone()))
+            .transpose()?
+            .map(Arc::new);
         let hopeless = pool(&settings, &settings.roles.base)?
             .hosts()
             .flat_map(|(name, host)| {
@@ -177,7 +199,7 @@ impl Bench {
     }
 
     pub fn embedder(&self) -> Option<&Embedder> {
-        self.embedder.as_ref()
+        self.embedder.as_deref()
     }
 
     /// An error if no backend of a role answers, or if commands cannot be run here.
@@ -265,22 +287,33 @@ impl Bench {
             let path = policy::resolve(&workspace.join(&file.path))?;
             store.mark_clean(&path.to_string_lossy(), &sha256(file.content.as_bytes())).await?;
         }
+        let mut dreamt = 0;
         if settings.memory.enabled {
-            let indexed = tokio::select! {
+            let prepared = async {
+                self.index(&store).await?;
+                if settings.evolution.dreams && spec.nights > 0 {
+                    dreamt = self.dream(&store, spec.nights, &settings, &place.path).await?;
+                    self.index(&store).await?;
+                }
+                Ok::<(), Error>(())
+            };
+            let prepared = tokio::select! {
                 biased;
                 () = stopping.cancelled() => None,
-                indexed = self.index(&store) => Some(indexed),
+                prepared = prepared => Some(prepared),
             };
-            let Some(indexed) = indexed else {
+            let Some(prepared) = prepared else {
                 db.close().await;
                 return Ok(Outcome::Stopped);
             };
-            indexed?;
+            prepared?;
             if self.by_words.get().is_some() {
                 settings.memory.embeddings = None;
             }
         }
         let with_memory = settings.memory.enabled;
+        // Its nights are over, and another one would count as the work of the task.
+        settings.evolution.dreams = false;
         let service = app::service(&self.cfg, Arc::new(settings), &place.path, db.clone(), sandbox)?;
         let left = Some(Left { db, place });
         let mut server = Server { service, store, user, thread: 0, declined: 0, left };
@@ -293,11 +326,56 @@ impl Bench {
         if let Ok(Outcome::Measured(measured) | Outcome::Judged(measured, _)) = &mut done
             && with_memory
         {
+            measured.dreamt = dreamt;
             measured.embeddings_error = self.by_words.get().cloned().or_else(|| server.service.embeddings_failure());
         }
         // Also after an error, so that nothing of it still runs beside the next one.
         server.end().await;
         done
+    }
+
+    /// Has Kuang dream as it does at night, but all nights at once and always of the same, and says how many memories that
+    /// has brought. It ends without the rest once it has taken as long as a task may.
+    async fn dream(&self, store: &Store, nights: u32, settings: &Settings, data: &Path) -> Result<u32, Error> {
+        let prompts = Prompts::load(data)?;
+        let embedder = self.embedder.clone().filter(|_| self.by_words.get().is_none());
+        let remembered = Dreamt { store: store.clone(), embedder, seed: "eval".to_owned() };
+        let dreams = Dreams::new(DreamParts {
+            store: store.clone(),
+            backends: pool(settings, &settings.roles.base)?,
+            redactor: self.redactor.clone(),
+            phases: vec![
+                Registered::new(Association::new(remembered.clone()), prompts.dream_association),
+                Registered::new(Schema::new(remembered), prompts.dream_schema),
+            ],
+            requests: dreams_of_night(settings),
+        });
+        store.add_first_recipes(OffsetDateTime::now_utc()).await?;
+        let all = async {
+            for night in (0..nights).map(|number| FIRST_NIGHT.checked_add(jiff::Span::new().days(i64::from(number)))) {
+                let night = night.map_err(|_| Error::Impossible)?.to_string();
+                loop {
+                    match dreams.next(&night, OffsetDateTime::now_utc()).await {
+                        // After a few of these in a row the night is over.
+                        Ok(Went::Dreamt | Went::Passed) | Err(Error::Endpoint(_)) => {}
+                        Ok(Went::Over(_)) => break,
+                        Ok(Went::Away(_)) => return Ok(()),
+                        Err(error) => return Err(error),
+                    }
+                }
+            }
+            Ok(())
+        };
+        if let Ok(done) = tokio::time::timeout(self.limit, all).await {
+            done?;
+        }
+        let dreamt = MemoryFilter {
+            state: Some(MemoryState::Active),
+            source: Some(Source::Dream),
+            before: None,
+            limit: u32::MAX,
+        };
+        Ok(u32::try_from(store.memories(&dreamt).await?.len()).unwrap_or(u32::MAX))
     }
 
     /// Makes the vectors of what is known, which the librarian would do beside the first message. An endpoint that fails
@@ -407,7 +485,7 @@ impl Bench {
         // A server can repeat its key in an answer.
         let failures = failures.iter().map(|failure| self.redactor.clean(failure)).collect();
         let cost = server.store.cost().await?;
-        let measured = Measured { took, cost, declined: server.declined, embeddings_error: None, failures };
+        let measured = Measured { took, cost, declined: server.declined, dreamt: 0, embeddings_error: None, failures };
         Ok(match verdict {
             Some(verdict) => Outcome::Judged(measured, verdict),
             None => Outcome::Measured(measured),

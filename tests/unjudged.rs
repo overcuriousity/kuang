@@ -129,6 +129,21 @@ fn evidence(judge: &ModelServer, at: usize) -> String {
     judge.requests()[at]["messages"][1]["content"].as_str().unwrap().to_owned()
 }
 
+/// A dream has no run. It comes from those of what it was made from.
+#[tokio::test]
+async fn of_a_dream_the_judge_is_shown_what_its_sources_had_in_view() {
+    let (f, judge) = judged_by(Some("no")).await;
+    let now = OffsetDateTime::now_utc();
+    let run = talked(&f, Some("<outside source=\"worker 9\">Open at ten.</outside>")).await;
+    let source = memory(&f, OPENS, Some(&run)).await;
+    let dream = support::dream(&f.store, "The owner likes to read in the morning.", &[source], now).await;
+    sqlx::query("UPDATE memories SET outside = 1 WHERE id = ?").bind(dream).execute(&f.store.pool).await.unwrap();
+    assert_eq!(finish(&f, now).await, 2);
+    let shown = evidence(&judge, 1);
+    assert!(shown.contains("Open at ten.") && !shown.contains("source=\"memory"), "{shown}");
+    assert_eq!(decisions(&f).await, [decision("memory", source, "no"), decision("memory", dream, "no")]);
+}
+
 #[tokio::test]
 async fn what_a_judge_says_no_to_marks_nothing_any_more() {
     let (f, judge) = judged_by(Some("no")).await;

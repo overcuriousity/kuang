@@ -61,13 +61,15 @@ impl Unjudged {
 
     async fn told(&self, entry: &Entry) -> Result<Told, Error> {
         Ok(match entry {
-            Entry::Memory(memory) => Told {
-                source: format!("memory {}", memory.id),
-                text: memory.content.clone(),
-                asked: memory.content.clone(),
-                runs: Vec::from_iter(memory.run_id),
-                is_known: memory.run_id.is_some(),
-            },
+            Entry::Memory(memory) => {
+                let (runs, is_known) = if memory.is_dream() {
+                    self.parts.store.runs_behind_dream(memory.id).await?
+                } else {
+                    (Vec::from_iter(memory.run_id), memory.run_id.is_some())
+                };
+                let (text, asked) = (memory.content.clone(), memory.content.clone());
+                Told { source: format!("memory {}", memory.id), text, asked, runs, is_known }
+            }
             Entry::Version(versioned) => {
                 let (name, version) = (versioned.skill.name.clone(), &versioned.version);
                 let source = format!("skill {name}");
