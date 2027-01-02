@@ -1418,9 +1418,13 @@ async fn a_hundred_thousand_messages_are_not_read() {
         ("what the owner wrote", "FROM messages m INDEXED BY messages_said", "messages_said"),
         ("the tasks by hand", "INDEXED BY tasks_by_hand", "tasks_by_hand"),
         ("what is expected", "checked_until, certainty\n               FROM forecasts", "forecasts_open"),
-        ("what is known", "INDEXED BY forecasts_dropped", "forecasts_dropped"),
+        (
+            "what is known",
+            "FROM forecasts INDEXED BY forecasts_dropped\n               WHERE dropped_at IS NOT NULL AND julianday(dropped_at) >= julianday(?) ORDER",
+            "forecasts_dropped",
+        ),
         ("what was undone", "x.kind = 'forecast'", "changed_item"),
-        ("the days", "FROM forecast_days", "PRIMARY KEY"),
+        ("the days", "FROM forecast_days WHERE forecast_id = ? AND day > ?", "PRIMARY KEY"),
         ("what a run expects", "FROM expected e JOIN", "PRIMARY KEY"),
         ("what was named", "FROM expected e INDEXED BY expected_forecast", "expected_forecast"),
     ];
