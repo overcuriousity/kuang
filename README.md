@@ -98,15 +98,16 @@ At night, when all else is done, Kuang dreams: a model makes guesses from what K
 
 **What becomes of a dreamt memory.** It is used like the others, but the model is told that it is its own guess and that you have not said it. The Memories page says "Dreamt by Kuang, a guess" and links to the memories that it was made from.
 
-- What you have said wins over it, and so does any other memory that contradicts it.
+- What you have said wins over it, and so does any other memory that contradicts it. If each says something that the other one does not, both stay.
 - A prompt has at most three guesses that have not helped yet.
 - If one of the memories behind it may come from a text from elsewhere, it is marked too. If one of them did harm, or is taken back with all that came from one page, file or run, the dream goes too.
+- It has proved useful once good answers in two conversations have relied on it.
 - One that no good answer has relied on in 28 days on which you used Kuang is retired, which you can undo.
 - You can edit or delete it. An edited one is your own, and a deleted one is not dreamt again while it can be brought back.
 
 **What becomes of a prediction.** Code checks it on each day on which you write, without a model. It gets into a prompt only once it is at least 97% certain that it comes true more often than the same happens at other times, which takes 10 checks or more, and it goes when that is no longer so. What you write within an hour after a reminder or a report in the same chat does not count. A prompt has at most three for the next hours, each with "expected, not certain". An answer can then offer to prepare for it, but nothing is started for it.
 
-**What it costs.** At most 12 requests in a night to the model of `app.roles.memory`, and now and then one more to put a way of dreaming in other words. Answers and workers go first. Each request that fails or is cut off counts too. Checks of predictions cost none.
+**What it costs.** At most 12 dreams in a night, each one request to the model of `app.roles.memory`, and now and then one more to put a way of dreaming in other words. Answers and workers go first. A dream that fails or is cut off counts too. It can cost more than one request: the next backend is asked, or the same one again if it is busy, and a short request finds out whether the model is still there. After three dreams in a row that failed, the night has no more. What a dream writes is then compared with your other memories, like all that is new. Checks of predictions cost none.
 
 **How it gets better.** Kuang dreams in several ways, called recipes. Those that bring more of use get more of the requests, and once it is nearly certain that one is worse, it gives way to a changed copy of the best.
 
@@ -117,7 +118,7 @@ At night, when all else is done, Kuang dreams: a model makes guesses from what K
 ```toml
 [app.evolution]
 dreams = false         # no dreams and no predictions
-# dream_requests = 5   # or fewer requests in a night, 0 to 50
+# dream_requests = 5   # or fewer dreams in a night, 0 to 50
 ```
 
 ### Search by meaning

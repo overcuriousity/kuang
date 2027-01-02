@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "UPDATE dream_nights SET asked = 0, place = place + NOT ?1, away = CASE WHEN ?1 THEN away + 1 ELSE 0 END\n               WHERE night = ?2 RETURNING away AS \"away!: u32\"",
+  "query": "UPDATE dream_nights SET asked = 0, place = place + NOT ?1, failed = failed + 1,\n                      away = CASE WHEN ?1 THEN away + 1 ELSE 0 END\n               WHERE night = ?2 RETURNING away AS \"away!: u32\"",
   "describe": {
     "columns": [
       {
@@ -22,5 +22,5 @@
       false
     ]
   },
-  "hash": "9ac9faf711d1b8063179f769fb26176aaacceec81b8bf90defc0860bcfbdd3d4"
+  "hash": "474f8d86a7c43bd6aa73cfc401f1cfbfdb09dc8ef039972c44b6b3b76b36d87c"
 }

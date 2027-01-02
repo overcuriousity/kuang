@@ -77,6 +77,8 @@ pub(crate) struct DreamNight {
     pub(crate) requests: u32,
     /// How often in a row no model was there.
     pub(crate) away: u32,
+    /// How many dreams in a row have failed, for that reason or another.
+    pub(crate) failed: u32,
     /// Why there were fewer dreams than there could have been.
     pub(crate) why: Option<String>,
     /// The recipes that had no material.
@@ -179,7 +181,7 @@ impl Store {
     pub(crate) async fn dream_night(&self, night: &str) -> Result<DreamNight, Error> {
         let row = sqlx::query!(
             r#"SELECT drawn AS "drawn: Json<Vec<i64>>", place, asked AS "asked: bool", requests AS "requests: u32",
-                      away AS "away: u32", why, idle AS "idle: Json<Vec<i64>>"
+                      away AS "away: u32", failed AS "failed: u32", why, idle AS "idle: Json<Vec<i64>>"
                FROM dream_nights WHERE night = ?"#,
             night
         );
@@ -190,6 +192,7 @@ impl Store {
             asked: row.asked,
             requests: row.requests,
             away: row.away,
+            failed: row.failed,
             why: row.why,
             idle: row.idle.0,
         })
@@ -211,7 +214,7 @@ impl Store {
     /// Has the night draw anew for the requests that are left, and try again if no model was there.
     pub(crate) async fn dream_again(&self, night: &str) -> Result<(), Error> {
         let sql = sqlx::query!(
-            "UPDATE dream_nights SET drawn = NULL, place = 0, asked = 0, away = 0, why = NULL, idle = '[]' WHERE night = ?",
+            "UPDATE dream_nights SET drawn = NULL, place = 0, asked = 0, away = 0, failed = 0, why = NULL, idle = '[]' WHERE night = ?",
             night
         );
         sql.execute(&self.pool).await?;
@@ -293,9 +296,13 @@ impl Store {
         Ok(dreams.fetch_all(&self.pool).await?.into_iter().collect())
     }
 
-    /// How many dreams this recipe has had in this night.
+    /// How many dreams this recipe has had in this night, without those for which no model was there.
     pub(crate) async fn dreams_by(&self, recipe: i64, night: &str) -> Result<i64, Error> {
-        let count = sqlx::query_scalar!("SELECT COUNT(*) FROM dreams WHERE recipe_id = ? AND night = ?", recipe, night);
+        let count = sqlx::query_scalar!(
+            "SELECT COUNT(*) FROM dreams WHERE recipe_id = ? AND night = ? AND NOT is_away",
+            recipe,
+            night
+        );
         Ok(count.fetch_one(&self.pool).await?)
     }
 
@@ -356,7 +363,8 @@ impl Store {
             note_seen(&mut tx, dream, material, false).await?;
         }
         let away = sqlx::query_scalar!(
-            r#"UPDATE dream_nights SET asked = 0, place = place + NOT ?1, away = CASE WHEN ?1 THEN away + 1 ELSE 0 END
+            r#"UPDATE dream_nights SET asked = 0, place = place + NOT ?1, failed = failed + 1,
+                      away = CASE WHEN ?1 THEN away + 1 ELSE 0 END
                WHERE night = ?2 RETURNING away AS "away!: u32""#,
             is_away,
             night
@@ -444,9 +452,12 @@ impl Store {
             note_seen(&mut tx, dream, &marked, true).await?;
         }
         note_seen(&mut tx, dream, material, false).await?;
-        sqlx::query!("UPDATE dream_nights SET place = place + 1, asked = 0, away = 0 WHERE night = ?", night)
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query!(
+            "UPDATE dream_nights SET place = place + 1, asked = 0, away = 0, failed = 0 WHERE night = ?",
+            night
+        )
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         // For its vector, and to compare it.
         self.nudge_librarian();

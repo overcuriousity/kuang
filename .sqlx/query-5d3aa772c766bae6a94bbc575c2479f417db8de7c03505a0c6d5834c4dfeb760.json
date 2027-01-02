@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT drawn AS \"drawn: Json<Vec<i64>>\", place, asked AS \"asked: bool\", requests AS \"requests: u32\",\n                      away AS \"away: u32\", why, idle AS \"idle: Json<Vec<i64>>\"\n               FROM dream_nights WHERE night = ?",
+  "query": "SELECT drawn AS \"drawn: Json<Vec<i64>>\", place, asked AS \"asked: bool\", requests AS \"requests: u32\",\n                      away AS \"away: u32\", failed AS \"failed: u32\", why, idle AS \"idle: Json<Vec<i64>>\"\n               FROM dream_nights WHERE night = ?",
   "describe": {
     "columns": [
       {
@@ -59,8 +59,19 @@
         }
       },
       {
-        "name": "why",
+        "name": "failed: u32",
         "ordinal": 5,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "dream_nights",
+            "name": "failed"
+          }
+        }
+      },
+      {
+        "name": "why",
+        "ordinal": 6,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -71,7 +82,7 @@
       },
       {
         "name": "idle: Json<Vec<i64>>",
-        "ordinal": 6,
+        "ordinal": 7,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -90,9 +101,10 @@
       false,
       false,
       false,
+      false,
       true,
       false
     ]
   },
-  "hash": "cf2e126ffe637a33da76cd9194072893b1a778105e5086e65ed447662f919cdd"
+  "hash": "5d3aa772c766bae6a94bbc575c2479f417db8de7c03505a0c6d5834c4dfeb760"
 }

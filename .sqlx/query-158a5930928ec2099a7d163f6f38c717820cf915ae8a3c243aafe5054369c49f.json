@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT COUNT(*) FROM dreams WHERE recipe_id = ? AND night = ?",
+  "query": "SELECT COUNT(*) FROM dreams WHERE recipe_id = ? AND night = ? AND NOT is_away",
   "describe": {
     "columns": [
       {
@@ -17,5 +17,5 @@
       false
     ]
   },
-  "hash": "96bb716ac07e9e06c0ec445c48cba6c84d7e45ebe3e4e87bed35494f49a998af"
+  "hash": "158a5930928ec2099a7d163f6f38c717820cf915ae8a3c243aafe5054369c49f"
 }

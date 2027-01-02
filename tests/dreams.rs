@@ -13,6 +13,7 @@ use jiff::civil::{Date, date, time as clock};
 use kuang::config::Embeddings;
 use kuang::dream::association::Association;
 use kuang::dream::material::{MOST_BY_MEANING, MOST_BY_WORDS, Remembered};
+use kuang::dream::prediction::Prediction;
 use kuang::dream::recipes::{Known, Recipe, RecipeSettings, Recipes};
 use kuang::dream::schema::Schema;
 use kuang::dream::{DreamParts, Dreams, Event, Form, Material, Phase, PhaseName, Registered, Written};
@@ -46,6 +47,7 @@ const PHASES: [PhaseName; 3] = [PhaseName::Association, PhaseName::Schema, Phase
 const MODEL: &str = "embeddinggemma-300m";
 const ASSOCIATION: &str = include_str!("../prompts/dream/association.txt");
 const SCHEMA: &str = include_str!("../prompts/dream/schema.txt");
+const PREDICTION: &str = include_str!("../prompts/dream/prediction.txt");
 
 /// Gives the memories that it was made with, and saves what the model says under `dreams`.
 struct StandIn {
@@ -108,6 +110,8 @@ struct Bench {
     names_first: bool,
     /// The phases of the server in place of the stand-ins, and by what.
     real: Option<Remembered>,
+    /// The phase of predictions too, with the messages of ada.
+    predicts: bool,
 }
 
 async fn bench(url: Url) -> Bench {
@@ -126,6 +130,7 @@ async fn bench(url: Url) -> Bench {
         empty: Vec::new(),
         names_first: false,
         real: None,
+        predicts: false,
     };
     b.has_material.store(true, Ordering::Relaxed);
     b.memories = vec![b.add("Plays chess every week.", false).await, b.add("Repairs old bicycles.", false).await];
@@ -176,6 +181,10 @@ impl Bench {
         let registered = |name: &PhaseName| match (&self.real, name) {
             (Some(of), PhaseName::Association) => Registered::new(Association::new(of.clone()), ASSOCIATION),
             (Some(of), PhaseName::Schema) => Registered::new(Schema::new(of.clone()), SCHEMA),
+            (_, PhaseName::Prediction) if self.predicts => {
+                let (owner, timezone, language) = ("ada".into(), "UTC".into(), "en".into());
+                Registered::new(Prediction { store: self.t.store.clone(), owner, timezone, language }, PREDICTION)
+            }
             _ => Registered::new(stand_in(name), "Dream of it."),
         };
         let phases = self.phases.iter().map(registered);
@@ -643,19 +652,68 @@ async fn a_dream_that_was_cut_off_is_asked_again_and_saved_once() {
 }
 
 #[tokio::test]
-async fn a_request_that_the_model_refuses_counts_and_the_next_recipe_has_its_turn() {
+async fn a_night_ends_after_three_dreams_in_a_row_that_failed_and_says_why() {
     let server = ModelServer::start().await;
     server.follow(|request| {
         let is_probe = request["max_tokens"] == json!(16);
         (std::time::Duration::ZERO, if is_probe { Reply::Text("yes".into()) } else { Reply::Status(400, "{}".into()) })
     });
+    let b = bench(server.url()).await;
+    b.night(NOW).await;
+    assert_eq!(b.texts("SELECT status FROM dreams").await, ["failed"; 3]);
+    assert!(b.numbers("SELECT COUNT(DISTINCT recipe_id) FROM dreams").await[0] >= 2, "the next one has its turn");
+    b.night(NOW).await;
+    assert_eq!(b.numbers("SELECT requests FROM dream_nights").await, [3]);
+    let why = "Kuang stopped dreaming, because three dreams in a row have failed.";
+    assert_eq!(b.texts("SELECT why FROM dream_nights").await, [why]);
+}
+
+#[tokio::test]
+async fn failed_dreams_with_others_between_them_do_not_end_a_night() {
+    let server = ModelServer::start().await;
+    let count = std::sync::atomic::AtomicU32::new(0);
+    server.follow_with(move |request| {
+        // It is asked once more without the form of the answer.
+        let (is_probe, is_again) = (request["max_tokens"] == json!(16), request["response_format"].is_null());
+        let fails = !is_probe && (is_again || count.fetch_add(1, Ordering::Relaxed) % 3 < 2);
+        (std::time::Duration::ZERO, if fails { Reply::Status(400, "{}".into()) } else { dreamt(&[]) })
+    });
     let mut b = bench(server.url()).await;
-    b.requests = 4;
+    b.requests = 6;
     b.night(NOW).await;
-    assert_eq!(b.texts("SELECT status FROM dreams").await, ["failed"; 4]);
-    assert!(b.numbers("SELECT COUNT(DISTINCT recipe_id) FROM dreams").await[0] >= 3);
+    let expected = ["failed", "failed", "nothing", "failed", "failed", "nothing"];
+    assert_eq!(b.texts("SELECT status FROM dreams ORDER BY id").await, expected);
+}
+
+/// It would be given the same counts again.
+#[tokio::test]
+async fn each_way_to_predict_is_asked_once_in_a_night() {
+    let server = ModelServer::start().await;
+    server.follow(|_| (std::time::Duration::ZERO, Reply::Text(r#"{"predictions": []}"#.into())));
+    let mut b = dreaming(server.url(), &without_vectors()[..5]).await;
+    let user = support::add_user(&b.t.pool, "ada").await;
+    (b.predicts, b.phases) = (true, PHASES.to_vec());
+    for (sql, count) in [
+        (
+            "INSERT INTO threads (id, user_id, name, origin, created_at, updated_at) VALUES (1, ?1, 'a', 'web', '', '')",
+            1,
+        ),
+        ("INSERT INTO runs (thread_id, kind, status, created_at) VALUES (1, 'chat', 'done', ?2)", 8),
+        (
+            "INSERT INTO messages (thread_id, run_id, role, content, created_at)
+             VALUES (1, (SELECT MAX(id) FROM runs), 'user', 'What is new?', ?2)",
+            8,
+        ),
+    ] {
+        for day in 1..=count {
+            sqlx::query(sql).bind(user).bind(NOW - DAY * day).execute(&b.t.pool).await.unwrap();
+        }
+    }
     b.night(NOW).await;
-    assert_eq!(b.numbers("SELECT requests FROM dream_nights").await, [4]);
+    assert_eq!(server.requests().len(), 3);
+    assert_eq!(b.numbers("SELECT DISTINCT recipe_id FROM dreams ORDER BY recipe_id").await, [7, 8, 9]);
+    b.job().next(NOW).await.unwrap();
+    assert_eq!(server.requests().len(), 3);
 }
 
 #[tokio::test]
@@ -1067,10 +1125,22 @@ async fn an_example_in_the_task_of_a_recipe_is_not_saved_either() {
     let server = ModelServer::start().await;
     let mut b = dreaming(server.url(), &without_vectors()).await;
     (b.requests, b.phases) = (1, vec![PhaseName::Association]);
-    b.run("UPDATE recipes SET prompt = 'Find it, such as \"Counts the steps of each stairway.\"'").await;
+    let example = "Counts the steps of each stairway.";
+    b.run(
+        "UPDATE recipes SET prompt = 'Find it, such as \"Counts the steps of each stairway.\"
+         or ”Likes the smell of rain.” or ‘Owns a red kite.’ or ‹Sings in the shower.› or ''Hates the sister''s parrot.'''",
+    )
+    .await;
     let of = |text: &str| json!({"from": [1, 2], "text": text});
-    let answer = json!({"dreams": [of("Counts the steps of each stairway."), of("Plans each journey weeks ahead.")]});
-    server.reply(Reply::Text(answer.to_string()));
+    let answer = [
+        example,
+        "Likes the smell of rain.",
+        "Owns a red kite.",
+        "Sings in the shower.",
+        "Hates the sister's parrot.",
+        "Plans each journey weeks ahead.",
+    ];
+    server.reply(Reply::Text(json!({"dreams": answer.map(of)}).to_string()));
     b.night(NOW).await;
     assert_eq!(b.dreamt().await, ["Plans each journey weeks ahead."]);
 }

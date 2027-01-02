@@ -1,5 +1,6 @@
 //! What the owner sees of dreaming: what the last night has brought, what Kuang expects, and by which recipes it dreams.
 
+use oc_kit::OcError;
 use serde::Serialize;
 use time::OffsetDateTime;
 use utoipa::ToSchema;
@@ -35,7 +36,7 @@ pub struct NightView {
     pub told: String,
     /// Why there were none, or fewer than there could have been.
     pub why: Option<String>,
-    /// How many requests it took, with those that were given up.
+    /// How many dreams were asked for, with those that failed or were given up.
     pub requests: u32,
     pub dreams: Vec<Dream>,
 }
@@ -166,7 +167,7 @@ impl NightView {
         let made = requests.unwrap_or_default();
         let told = match (made, requests) {
             (0, None) if !is_over => "not over yet, and Kuang dreams last.".to_owned(),
-            (0, None) => "no dreams. Dreaming was off then.".to_owned(),
+            (0, None) => "no dreams. Kuang did not come to dreaming.".to_owned(),
             (0, Some(_)) => "no dreams.".to_owned(),
             (_, _) if parts.is_empty() => format!("{} brought nothing.", counted(made, "request")),
             (_, _) => format!("{} brought {}.", counted(made, "request"), parts.join(" and ")),
@@ -201,7 +202,9 @@ impl Service {
         let forecasts: Vec<ForecastView> =
             store.forecasts_with_checks(now).await?.into_iter().map(ForecastView::from).collect();
         let recipes: Recipes = store.recipes(&settings.dream_phases(), settings.evolution.dream_requests).await?;
-        let shares = recipes.shares();
+        // A chat must not wait for so many draws.
+        let shares = tokio::task::spawn_blocking(move || recipes.shares()).await;
+        let shares = shares.map_err(|error| OcError::internal(format!("drawing recipes has failed: {error}")))?;
         let recipes = store.recipes_in_use().await?.into_iter();
         let recipes = recipes.map(|row| {
             let share = shares.get(&row.id).copied();

@@ -419,7 +419,7 @@ async fn a_night_without_dreams_says_why() {
     let sql = "INSERT INTO nights (day, job, ended_at, done) VALUES ('2027-01-02', 'dreams', ?, '{}')";
     sqlx::query(sql).bind(now()).execute(&g.a.st.pool).await.unwrap();
     let page = g.page("/loops").await;
-    has(of_dreams(&page), &["Night of 2027-01-02: no dreams. Dreaming was off then."]);
+    has(of_dreams(&page), &["Night of 2027-01-02: no dreams. Kuang did not come to dreaming."]);
     assert!(!of_dreams(&page).contains("there are 2"));
 }
 
@@ -575,7 +575,10 @@ async fn a_replaced_recipe_can_be_brought_back_from_the_log() {
         sqlx::query(sql).execute(pool).await.unwrap();
     }
     let page = g.page("/loops").await;
-    has(item(of_dreams(&page), "change-77"), &["Replaced by Kuang", "Recipe 2", "Recipe 10"]);
+    has(
+        item(of_dreams(&page), "change-77"),
+        &["Replaced by Kuang, by what became of its dreams", "Recipe 2", "Recipe 10"],
+    );
     has(item(of_dreams(&page), "recipe-10"), &["Change 77"]);
     assert_eq!(g.press("/changes/77/undo", "").await.status(), StatusCode::SEE_OTHER);
     let page = g.page("/loops").await;

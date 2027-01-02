@@ -5,7 +5,7 @@ use std::ops::RangeInclusive;
 
 use serde::Serialize;
 
-use super::odds::{Counts, Rates, at_least, below, better, line_seen};
+use super::odds::{Counts, Rates, all_fail, at_least, below, better, line_seen};
 
 /// What a loop does, as it is saved too.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
@@ -193,8 +193,11 @@ pub const DREAM_BEFORE: (u32, u32) = (1, 3);
 /// A phase without a request for so many nights goes first.
 pub const DREAM_NIGHTS: i32 = 7;
 
-/// After so many tries in a row in which no model was there, a night has no more dreams.
+/// After so many tries in a row in which no model was there, a night has no more dreams...
 pub const DREAM_AWAY: u32 = 3;
+
+/// ...nor after so many dreams in a row that failed, for whatever reason: a model that is too slow would be busy for an hour.
+pub const DREAM_FAILED: u32 = 3;
 
 /// A day is compared with what the owner did at the other times of so many days before it. Also how long nothing is expected
 /// again that was dropped.
@@ -304,9 +307,14 @@ pub const DREAM_FEWEST: u32 = 5;
 /// result, and with this about one of them is replaced in a year (`tests/loop_dreams.rs`).
 pub const DREAM_CERTAINTY: f64 = 0.98;
 
-/// A recipe is replaced at once if nothing could be used of so many answers in a row. One that says that there is nothing does
-/// not count: that is often right, and recipes that are equally good would take turns.
+/// A recipe is replaced at once if nothing could be used of at least so many answers in a row. One that says that there is
+/// nothing does not count: that is often right, and recipes that are equally good would take turns...
 pub const DREAM_UNUSABLE: u32 = 10;
+
+/// ...and if so many would be as unlikely as this, were it no worse than the others. They are looked at all the time. With this,
+/// one of three equal recipes goes at most twice in a year, also with a model whose answers can hardly ever be used, and one
+/// that is broken soon does (`tests/loop_dreams.rs`).
+pub const DREAM_UNUSABLE_BY_CHANCE: f64 = 0.002;
 
 /// After so many days without use, a memory that was dreamt is retired.
 pub const DREAM_UNUSED: u32 = 28;
@@ -327,6 +335,12 @@ pub struct Weakest {
 pub fn dream_mean(Counts { good, bad }: Counts) -> f64 {
     let (useful, useless) = (f64::from(DREAM_BEFORE.0), f64::from(DREAM_BEFORE.1));
     (useful + good) / (useful + useless + good + bad)
+}
+
+/// Whether it is the recipe that nothing could be used of so many of its last answers, and not what is the same for all: the
+/// model and the memories. `others` are the answers of the other ones in that time, good if something could be used.
+pub fn is_unusable(in_a_row: u32, others: Counts) -> bool {
+    in_a_row >= DREAM_UNUSABLE && all_fail(in_a_row, others) <= DREAM_UNUSABLE_BY_CHANCE
 }
 
 /// By the results of the recipes of a phase, of which so many are `new` since the last replacement. Nothing if they do not say

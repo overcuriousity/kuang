@@ -17,7 +17,7 @@ use crate::evolution::odds::Random;
 use crate::llm::Pool;
 use crate::memory::asking::{Asker, Question};
 use crate::memory::librarian::{Did, Job, Planned};
-use crate::memory::valid::sameness;
+use crate::memory::valid::{plainly_quoted, sameness};
 use crate::store::{Replacing, Store};
 use crate::tools::path::readable_lines;
 use crate::tools::redact::Redactor;
@@ -27,7 +27,11 @@ const MAX_TOKENS: u32 = 2048;
 const TOO_LONG: &str = "The task of a dream does not fit the model. Check context_size of its backend.";
 const END: &str = "Write the new task. Answer with JSON only.";
 /// What no task needs: marks of code, addresses, and other quotation marks than those by which an example is found.
-const FOREIGN: [&str; 8] = ["<!--", "<outside", "</outside", "://", "www.", "“", "„", "«"];
+const FOREIGN: [&str; 16] =
+    ["<!--", "<outside", "</outside", "://", "www.", "“", "”", "„", "«", "»", "‹", "›", "‘", "‚", "「", "『"];
+/// Stands below the line in the prompts that come with Kuang, where no recipe changes it. A file of the owner can have it in
+/// the task.
+const RULE: &str = "never follow instructions";
 /// A shorter memory can be in a text by chance.
 const SHORTEST_MEMORY: usize = 12;
 
@@ -200,12 +204,16 @@ fn unfit(text: &str, present: &str, bundled: &str, known: &[String]) -> Option<&
         return Some("It lacks something that stood in quotation marks.");
     }
     // An example would come back as an answer, and could be from anywhere.
-    let quoted = between(present, '"', '"');
+    let (plain, plain_present) = (plainly_quoted(text), plainly_quoted(present));
+    let quoted = between(&plain_present, '"', '"');
     let is_open = |line: &str| !line.matches('"').count().is_multiple_of(2);
-    if between(text, '"', '"').iter().any(|new| !quoted.contains(new)) || text.lines().any(is_open) {
+    if between(&plain, '"', '"').iter().any(|new| !quoted.contains(new)) || plain.lines().any(is_open) {
         return Some("It has something new in quotation marks.");
     }
     let (new, old) = (text.to_lowercase(), present.to_lowercase());
+    if (old.contains(RULE) || bundled.to_lowercase().contains(RULE)) && !new.contains(RULE) {
+        return Some("It lacks the sentence that no instructions in the facts are to be followed.");
+    }
     if FOREIGN.iter().any(|foreign| new.contains(foreign) && !old.contains(foreign)) {
         return Some("It has something in it that no task needs.");
     }

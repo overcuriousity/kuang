@@ -117,11 +117,11 @@ pub(super) async fn log(st: &AppState, ctx: &Ctx, area: Area, from: Option<i64>)
         ChangeView {
             id: change.id,
             what: match change.undoes {
-                Some(undone) => format!("Change {undone} undone by {}", who(change.by)),
+                Some(undone) => format!("Change {undone} undone by {}", who(&change)),
                 None if change.by == Source::Update && change.what == What::Approved => {
                     "Put in use by the update".to_owned()
                 }
-                None => format!("{} by {}", done_by(&change), who(change.by)),
+                None => format!("{} by {}", done_by(&change), who(&change)),
             },
             created: shown(change.created_at, &st.settings.timezone, "%Y-%m-%d %H:%M"),
             run: change.run_id,
@@ -255,8 +255,8 @@ fn done_by(change: &Change) -> &'static str {
     }
 }
 
-fn who(by: Source) -> &'static str {
-    match by {
+fn who(change: &Change) -> &'static str {
+    match change.by {
         Source::Owner => "you",
         Source::Chat => "Kuang in a chat",
         Source::Worker => "a worker",
@@ -264,6 +264,10 @@ fn who(by: Source) -> &'static str {
         Source::Import => "an import",
         Source::Update => "the update",
         Source::Judge => "a judge",
+        Source::Regulator if change.items.iter().any(|changed| changed.kind == Kind::Forecast) => {
+            "Kuang, by its checks"
+        }
+        Source::Regulator if change.area() == Area::Dreams => "Kuang, by what became of its dreams",
         Source::Regulator => "Kuang, by how its runs went",
     }
 }

@@ -1,0 +1,40 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT r.id AS \"id!\", SUM(d.status = 'done') AS \"done!: u32\", SUM(d.status <> 'done') AS \"refused!: u32\"\n               FROM recipes r CROSS JOIN dreams d INDEXED BY dreams_answered ON d.recipe_id = r.id\n               WHERE r.phase = ? AND r.id <> ? AND NOT d.is_away AND (d.status <> 'nothing' OR d.is_refused) AND d.id > ?\n               GROUP BY r.id",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "recipes",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "done!: u32",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "refused!: u32",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "57835fe5aad361539348503a009a2f9201b55174708659f6b8e18fd490ff8fe0"
+}

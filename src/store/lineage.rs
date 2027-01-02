@@ -135,10 +135,10 @@ pub(super) async fn merge_dreams(db: &mut SqliteConnection, [one, other]: [i64; 
     let both = Json([one, other]);
     sqlx::query!(
         "WITH part AS (SELECT * FROM dreamt WHERE kind = 'memory' AND item IN (SELECT value FROM json_each(?2)))
-         INSERT INTO dreamt (dream_id, kind, item, useful, judged_at, run_id)
-         SELECT dream_id, kind, ?1, (SELECT MAX(useful) FROM part WHERE useful = 1),
-                (SELECT MAX(judged_at) FROM part WHERE useful = 1), (SELECT MAX(run_id) FROM part WHERE useful = 1)
-         FROM part ORDER BY dream_id LIMIT 1",
+         INSERT INTO dreamt (dream_id, kind, item, useful, judged_at, run_id, other_run_id)
+         SELECT p.dream_id, p.kind, ?1, u.useful, u.judged_at, u.run_id, u.other_run_id
+         FROM (SELECT * FROM part ORDER BY dream_id LIMIT 1) p
+         LEFT JOIN (SELECT * FROM part WHERE useful = 1 ORDER BY dream_id LIMIT 1) u",
         into,
         both
     )

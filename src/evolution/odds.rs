@@ -60,6 +60,12 @@ pub fn below(good: f64, bad: f64, line: f64) -> f64 {
     chance.clamp(0.0, 1.0)
 }
 
+/// How likely the next ones, so many, would all be bad, if what these counts show is known of them and no more.
+pub fn all_fail(next: u32, Counts { good, bad }: Counts) -> f64 {
+    let sum = |good: f64, bad: f64| ln_gamma(1.0 + bad) - ln_gamma(2.0 + good + bad);
+    (sum(good, bad + f64::from(next)) - sum(good, bad)).exp()
+}
+
 /// How likely at least `hits` of so many tries are if each one is a hit with this probability.
 pub fn at_least(hits: u32, tries: u32, probability: f64) -> f64 {
     match hits {

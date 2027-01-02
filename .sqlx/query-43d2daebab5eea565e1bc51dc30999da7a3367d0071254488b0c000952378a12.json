@@ -1,0 +1,33 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT m.id AS \"id!\", MAX(m.created_at,\n                    COALESCE((SELECT MAX(h.created_at) FROM changed c CROSS JOIN changes h ON h.id = c.change_id\n                              WHERE c.kind = 'memory' AND c.item = m.id), ''),\n                    COALESCE((SELECT MAX(ended_at) FROM good_uses WHERE memory = m.id), '')) AS \"since!: OffsetDateTime\"\n           FROM dreamt w INDEXED BY dreamt_open CROSS JOIN memories m ON m.id = w.item\n           WHERE w.judged_at IS NULL AND w.kind = 'memory' AND m.state = 'active' AND NOT m.stated\n             -- That one only waits for what the owner writes next.\n             AND (SELECT MIN(thread_id) <> MAX(thread_id) FROM good_uses WHERE memory = m.id) IS NOT 1",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "memories",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "since!: OffsetDateTime",
+        "ordinal": 1,
+        "type_info": "Null",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      null
+    ]
+  },
+  "hash": "43d2daebab5eea565e1bc51dc30999da7a3367d0071254488b0c000952378a12"
+}

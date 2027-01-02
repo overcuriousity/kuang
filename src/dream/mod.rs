@@ -27,7 +27,7 @@ use self::forecasts::Said;
 use self::recipes::Recipe;
 use crate::error::Error;
 use crate::evolution::odds::Random;
-use crate::evolution::rules::{DREAM_AWAY, FORECAST_OPEN, FORECAST_WEEKLY};
+use crate::evolution::rules::{DREAM_AWAY, DREAM_FAILED, FORECAST_OPEN, FORECAST_WEEKLY};
 use crate::llm::Pool;
 use crate::memory::asking::{Answer, Asker, Question, is_an_example};
 use crate::memory::valid;
@@ -41,6 +41,9 @@ pub(crate) const NO_REQUESTS: &str = "Kuang does not dream, because app.evolutio
 const NO_RECIPES: &str = "Kuang did not dream, because no recipe is in use.";
 /// For a run, or because the server was stopped.
 const GIVEN_UP: &str = "A dream was given up for something else, which cost the night a request.";
+const FAILED: &str = "Kuang stopped dreaming, because three dreams in a row have failed.";
+const ONCE: &str =
+    "More predictions can come in the next night, because nothing that they are made from changes before.";
 pub(crate) const AWAY: &str = "Kuang stopped dreaming, because no model answered.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, sqlx::Type, Serialize, Deserialize, ToSchema)]
@@ -88,6 +91,11 @@ pub struct Material {
 pub trait Phase: Send + Sync {
     fn name(&self) -> PhaseName;
 
+    /// Whether the same recipe is given the same once more in the same night, so that asking again brings nothing.
+    fn is_once_a_night(&self) -> bool {
+        false
+    }
+
     /// Nothing when there is not enough to dream about, with the reason as a sentence.
     fn material(
         &self,
@@ -102,6 +110,7 @@ pub trait Phase: Send + Sync {
 /// A [`Phase`] that can stand in a list with others.
 trait AnyPhase: Send + Sync {
     fn name(&self) -> PhaseName;
+    fn is_once_a_night(&self) -> bool;
     fn material<'a>(
         &'a self,
         recipe: &'a Recipe,
@@ -113,6 +122,10 @@ trait AnyPhase: Send + Sync {
 impl<P: Phase> AnyPhase for P {
     fn name(&self) -> PhaseName {
         Phase::name(self)
+    }
+
+    fn is_once_a_night(&self) -> bool {
+        Phase::is_once_a_night(self)
     }
 
     fn material<'a>(
@@ -229,6 +242,9 @@ impl Dreams {
         if so_far.away >= DREAM_AWAY {
             return Ok(Went::Away(AWAY.to_owned()));
         }
+        if so_far.failed >= DREAM_FAILED {
+            return Ok(Went::Over(store.explain_night(night, FAILED).await?));
+        }
         let left = requests.saturating_sub(so_far.requests);
         if left == 0 {
             let why = match so_far {
@@ -265,6 +281,11 @@ impl Dreams {
             store.pass_dream(night).await?;
             return Ok(Went::Passed);
         };
+        if registered.phase.is_once_a_night() && store.dreams_by(recipe.id, night).await? > 0 {
+            store.explain_night(night, ONCE).await?;
+            store.leave_idle(night, recipe.id).await?;
+            return Ok(Went::Passed);
+        }
         let material = match registered.phase.material(&recipe, date).await? {
             Ok(material) => material,
             Err(why) => {

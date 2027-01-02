@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE dreamt INDEXED BY dreamt_proved SET judged_at = NULL, useful = NULL, run_id = NULL, other_run_id = NULL\n             WHERE run_id IS NOT NULL AND EXISTS (SELECT 1 FROM unlearned_runs u WHERE u.run_id = dreamt.run_id)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": []
+  },
+  "hash": "165157b41514fcb8c1897e6de4c00592cfd6748614b09a1359f1c0a0b41000b3"
+}

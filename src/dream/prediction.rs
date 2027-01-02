@@ -51,6 +51,11 @@ impl Phase for Prediction {
         PhaseName::Prediction
     }
 
+    /// The days end with the one before the night.
+    fn is_once_a_night(&self) -> bool {
+        true
+    }
+
     async fn material(&self, recipe: &Recipe, night: Date) -> Result<Result<Material, String>, Error> {
         // Nothing of an answer could be saved.
         if self.store.undecided_forecasts().await?.0 >= FORECAST_OPEN {

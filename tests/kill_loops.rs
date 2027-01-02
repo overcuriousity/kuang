@@ -461,11 +461,18 @@ async fn dreamt(server: &Server) {
     let thread = store.thread(user, Some("home"), Origin::Web).await.unwrap().id;
     let other = put(&store, "The user has a boat.", Source::Harvest).await;
     let dream = support::dream_in(&store, &pool, "The user rows before work.", &[], now - 40 * day).await;
+    // Days count only if the judge does.
+    let sql =
+        "INSERT INTO judge_rates (judge, question, wording, good_accepted, good, bad_caught, bad, updated_at, is_poor)
+               VALUES ('m', 'relied', 'w', 10, 10, 10, 10, '2026-01-01T00:00:00Z', 0)";
+    sqlx::query(sql).execute(&pool).await.unwrap();
     for ago in 1..=35 {
         let at = now - ago * day;
-        let sql =
-            "INSERT INTO runs (thread_id, kind, status, created_at, ended_at) VALUES (?1, 'chat', 'done', ?2, ?2)";
+        let sql = "INSERT INTO runs (thread_id, kind, status, verdict, verdict_source, created_at, ended_at)
+             VALUES (?1, 'chat', 'done', 'met', 'code', ?2, ?2)";
         let run = sqlx::query(sql).bind(thread).bind(at).execute(&pool).await.unwrap().last_insert_rowid();
+        let sql = "INSERT INTO verdicts (run_id, source, verdict, created_at) VALUES (?, 'code', 'met', ?)";
+        sqlx::query(sql).bind(run).bind(at).execute(&pool).await.unwrap();
         for memory in [other, dream] {
             let sql =
                 "INSERT INTO effects (run_id, kind, item, relied, misled, judge) VALUES (?, 'memory', ?, 0, 0, 'm w')";
