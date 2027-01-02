@@ -347,9 +347,8 @@ async fn of_two_that_contradict_each_other_one_takes_the_place_of_the_other() {
 // Dreams
 
 #[tokio::test]
-async fn a_dream_gives_way_to_what_no_dream_has_written_whatever_is_said_of_the_two() {
-    let both = Relation::BothNeeded(BOTH.to_owned());
-    for relation in [Relation::FirstSaysAll, Relation::SecondSaysAll, both, Relation::Contradict] {
+async fn a_dream_gives_way_to_what_no_dream_has_written_if_only_one_of_the_two_can_stay() {
+    for relation in [Relation::FirstSaysAll, Relation::SecondSaysAll, Relation::Contradict] {
         for (dream_first, outside) in [(true, false), (false, false), (true, true)] {
             let b = bench().await;
             let known = b.add_without_vector(NewMemory { outside, ..noted(DOG) }).await;
@@ -410,12 +409,11 @@ async fn by_day_a_dream_is_compared_with_the_nearest_one_that_it_was_not_made_fr
     // What has taken the place of a source counts as that.
     assert!(b.t.store.merge(source, changed, &Relation::FirstSaysAll, None, &[], NOW).await.unwrap());
     b.vector(dream, NORTH).await;
-    b.server.reply(answer("both_needed"));
+    b.server.reply(answer("first_says_all"));
     assert_eq!(b.finish().await, 1);
-    assert_eq!(b.decisions().await[1], ("both_needed".to_owned(), other, dream));
+    assert_eq!(b.decisions().await[1], ("first_says_all".to_owned(), other, dream));
     assert_eq!((b.memory(source).await.state, b.memory(other).await.state), (Active, Active));
     assert_eq!((b.memory(dream).await.state, b.memory(dream).await.replaced_by), (Replaced, Some(other)));
-    assert_eq!(b.server.requests().len(), 2, "no sentence is asked for");
 }
 
 #[tokio::test]
@@ -561,6 +559,17 @@ async fn a_dream_and_a_later_fact_that_are_both_needed_both_stay() {
     assert_eq!(b.states().await, [Active, Active]);
     assert_eq!(b.server.requests().len(), 1);
     assert_eq!(b.finish().await, 0, "they are not asked about again");
+}
+
+/// The dream then has something to say that nobody has said, and nothing of what was said goes.
+#[tokio::test]
+async fn a_dream_and_what_was_said_before_it_both_stay_if_both_are_needed() {
+    let b = bench().await;
+    let Added::New(fact) = b.t.store.add_memory(noted(DOG), NOW).await.unwrap() else { panic!() };
+    let dream = support::dream(&b.t, BELLO, &[], NOW + HOUR).await;
+    let both = Relation::BothNeeded(BOTH.into());
+    assert!(!b.t.store.merge(fact.id, dream, &both, None, &[], NOW + HOUR).await.unwrap());
+    assert_eq!(b.states().await, [Active, Active]);
 }
 
 /// What was first said before the dream cannot have been taken from it, also if it was said again since.

@@ -304,9 +304,9 @@ impl Store {
     /// later, whenever Kuang has read it. False if that one is from outside, nothing has cleared it, and the other one is
     /// not like that: then a page could take from the owner what they have said.
     ///
-    /// A dream is a guess, so one that is beside what no dream has written goes, whatever is said of the two. But what a
-    /// model has saved since without the words of the owner can be the dream once more. Then the dream stays if it says all
-    /// of that, and both do if both are needed. What is made of two dreams is one too.
+    /// A dream is a guess, so beside what no dream has written it goes, if one says all of the other or they contradict each
+    /// other. But what a model has saved since without the words of the owner can be the dream once more. Then the dream stays
+    /// if it says all of that. If both are needed, both stay. What is made of two dreams is one too.
     pub async fn merge(
         &self,
         first: i64,
@@ -328,16 +328,14 @@ impl Store {
         let items = match relation {
             _ if first == second => return Ok(false),
             Relation::Different => return Ok(false),
+            Relation::BothNeeded(_) if one.is_dream() != other.is_dream() => return Ok(false),
             _ if one.is_dream() != other.is_dream() => {
                 let (dream, fact) = if one.is_dream() { (&one, &other) } else { (&other, &one) };
                 let says_all = if one.is_dream() { Relation::FirstSaysAll } else { Relation::SecondSaysAll };
-                let is_open = *relation == says_all || matches!(relation, Relation::BothNeeded(_));
-                if !is_open || !can_repeat(&mut tx, fact, dream).await? {
-                    into(fact, dream)?
-                } else if *relation == says_all {
+                if *relation == says_all && can_repeat(&mut tx, fact, dream).await? {
                     into(dream, fact)?
                 } else {
-                    return Ok(false);
+                    into(fact, dream)?
                 }
             }
             Relation::FirstSaysAll => into(&one, &other)?,
