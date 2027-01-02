@@ -803,6 +803,8 @@ async fn verdicts_from_before_a_threshold_has_moved_no_longer_count() {
         let run = answered(&f, 0.1).await;
         relied(&f, run, memory, "someone").await;
     }
+    // Times are compared to the millisecond, and a fast server would do both in one.
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
     let wording = wording(&f, "answered").await;
     f.store.store.save_threshold(DECISION, Question::Answered, &wording, 0.3, 50).await.unwrap();
     measure(&f).await;

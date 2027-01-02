@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT r.id AS \"id!\", SUM(d.status = 'done') AS \"done!: u32\", SUM(d.status <> 'done') AS \"refused!: u32\"\n               FROM recipes r CROSS JOIN dreams d INDEXED BY dreams_answered ON d.recipe_id = r.id\n               WHERE r.phase = ? AND r.id <> ? AND NOT d.is_away AND (d.status <> 'nothing' OR d.is_refused) AND d.id > ?\n               GROUP BY r.id",
+  "query": "SELECT r.id AS \"id!\", SUM(d.status = 'done') AS \"done!: u32\", SUM(d.status <> 'done') AS \"unfit!: u32\"\n               FROM recipes r CROSS JOIN dreams d INDEXED BY dreams_answered ON d.recipe_id = r.id\n               WHERE r.phase = ? AND r.id <> ? AND NOT d.is_away AND (d.status <> 'nothing' OR d.is_refused) AND d.id > ?\n               GROUP BY r.id",
   "describe": {
     "columns": [
       {
@@ -21,7 +21,7 @@
         "origin": "Expression"
       },
       {
-        "name": "refused!: u32",
+        "name": "unfit!: u32",
         "ordinal": 2,
         "type_info": "Integer",
         "origin": "Expression"
@@ -36,5 +36,5 @@
       false
     ]
   },
-  "hash": "57835fe5aad361539348503a009a2f9201b55174708659f6b8e18fd490ff8fe0"
+  "hash": "8c9c595047fda4ce7826f4caaaccb4e8109e515b1d6f3774f8a9d69ddfe462f4"
 }

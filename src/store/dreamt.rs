@@ -374,7 +374,7 @@ async fn without_answers(
             continue;
         }
         let others = sqlx::query!(
-            r#"SELECT r.id AS "id!", SUM(d.status = 'done') AS "done!: u32", SUM(d.status <> 'done') AS "refused!: u32"
+            r#"SELECT r.id AS "id!", SUM(d.status = 'done') AS "done!: u32", SUM(d.status <> 'done') AS "unfit!: u32"
                FROM recipes r CROSS JOIN dreams d INDEXED BY dreams_answered ON d.recipe_id = r.id
                WHERE r.phase = ? AND r.id <> ? AND NOT d.is_away AND (d.status <> 'nothing' OR d.is_refused) AND d.id > ?
                GROUP BY r.id"#,
@@ -383,8 +383,8 @@ async fn without_answers(
             last.first
         );
         let others = others.fetch_all(&mut *db).await?;
-        let count = |of: fn(u32, u32) -> u32| others.iter().map(|row| f64::from(of(row.done, row.refused))).sum();
-        let of_others = Counts { good: count(|done, _| done), bad: count(|_, refused| refused) };
+        let count = |of: fn(u32, u32) -> u32| others.iter().map(|row| f64::from(of(row.done, row.unfit))).sum();
+        let of_others = Counts { good: count(|done, _| done), bad: count(|_, unfit| unfit) };
         if !is_unusable(last.unusable, of_others) {
             continue;
         }

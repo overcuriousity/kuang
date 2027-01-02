@@ -298,15 +298,20 @@ async fn a_dream_of_a_merge_is_not_compared_with_its_parts_once_that_is_undone()
 }
 
 #[tokio::test]
-async fn at_night_a_dream_goes_and_what_no_dream_has_written_stays() {
-    for answer in ["contradict", "first_says_all", "second_says_all", "both_needed"] {
+async fn at_night_a_dream_goes_unless_both_are_needed_and_what_no_dream_has_written_stays() {
+    for (answer, becomes) in [
+        ("contradict", MemoryState::Replaced),
+        ("first_says_all", MemoryState::Replaced),
+        ("second_says_all", MemoryState::Replaced),
+        ("both_needed", MemoryState::Active),
+    ] {
         let b = bench(true).await;
         b.server.follow_with(move |_| (std::time::Duration::ZERO, Reply::Text(relation(answer))));
         let known = b.add("Ada mends clocks", 0.0).await;
         let dream = support::dream(&b.t, "Ada mends no clocks", &[], NOW + DAY).await;
         b.t.store.set_vector(Indexed::Memory, dream, MODEL, &[1.0, 0.0]).await.unwrap();
         b.night(NOW).await;
-        assert_eq!((b.state(known).await, b.state(dream).await), (MemoryState::Active, MemoryState::Replaced));
+        assert_eq!((b.state(known).await, b.state(dream).await), (MemoryState::Active, becomes), "{answer}");
         assert_eq!(b.server.requests().len(), 1, "no sentence is asked for");
     }
 }
