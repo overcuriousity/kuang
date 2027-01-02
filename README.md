@@ -89,19 +89,30 @@ Memories and skills go to your model server with your messages, but not to guest
 
 ### Dreams
 
-At night, when all else is done, the model of `app.roles.memory` is given some of your memories and asked for something new: what connects a few that seem to have nothing to do with each other, or the general rule behind similar ones. Mostly it finds nothing, and then nothing is saved. What it finds is a memory like the others, with these differences:
+At night, when all else is done, Kuang dreams: a model makes guesses from what Kuang knows, and Kuang finds out later which of them were worth something. A guess is always marked as one, for you and for the model.
 
-- It is a guess, and can be wrong. The model is told that it is its own guess and that you have not said it, and the Memories page says "Dreamt by Kuang, a guess" and links to the memories that it was made from. These stay in use.
-- When it contradicts something that is no guess, or says the same, it gives way. But what a model saves afterwards without your words for it can be the same guess once more. So the guess stays if it says all of that, and both stay if each says something of its own. A prompt has at most three guesses that have not helped yet.
-- If one of the memories behind it may come from a text from elsewhere, it is marked too, and a judge is asked about it in the same way.
-- If one of them is retired because it did harm, or taken back with all that came from one page, file or run, the dream goes too.
-- You can edit or delete it. An edited one is your own, and one that you have deleted is not dreamt again while it can still be brought back.
+**What it does.** There are two kinds:
 
-Kuang also looks for when you write, and about what, such as invoices on Friday afternoons. Code counts your own messages by weekday, hour and word, and the model gets these counts and no message. What it then expects is checked on each day on which you write, without a model. It gets into the prompt only once it is at least 97% certain that it comes true more often than the same happens at other times at which you write, which takes 10 checks or more, and it goes when that is no longer so. What you write within an hour after a reminder or a report in the same chat does not count. A prompt has at most three of these for the next hours, each with "expected, not certain", and the page of a run shows them. An answer can then offer to prepare for it, but no run is started for it.
+- **Memories.** The model is given some of your memories and asked what connects a few that seem to have nothing to do with each other, or which rule is behind similar ones. From three appointments that you have moved to the afternoon could follow that you like afternoons. Often it finds nothing, and then nothing is saved. This takes at least 10 memories.
+- **Predictions** of when you will write and about what, such as invoices on Friday afternoons. The model is given counts of your messages by weekday, hour and word, and no message. This takes messages on at least 7 days.
 
-Kuang finds out which of its guesses were worth something: a memory when an answer that went well relied on it, a prediction when it holds. A dreamt memory that no good answer has relied on in 28 days on which you used Kuang is retired, which you can undo. Kuang dreams in several ways, called recipes. Those that bring more of use get more of the requests, and once it is nearly certain that one is worse, it gives way to a changed copy of the best. The Loops page shows that, and there you can undo it.
+**What becomes of a dreamt memory.** It is used like the others, but the model is told that it is its own guess and that you have not said it. The Memories page says "Dreamt by Kuang, a guess" and links to the memories that it was made from.
 
-Memories take at least 10 others to be made from, and predictions messages on 7 days. Up to 12 requests are made in a night, and answers and workers go first. `kuang night` does it at once. With `[app.checks] answers = false` Kuang only makes predictions, because it would not find out whether a memory was of use.
+- What you have said wins over it, and so does any other memory that contradicts it.
+- A prompt has at most three guesses that have not helped yet.
+- If one of the memories behind it may come from a text from elsewhere, it is marked too. If one of them did harm, or is taken back with all that came from one page, file or run, the dream goes too.
+- One that no good answer has relied on in 28 days on which you used Kuang is retired, which you can undo.
+- You can edit or delete it. An edited one is your own, and a deleted one is not dreamt again while it can be brought back.
+
+**What becomes of a prediction.** Code checks it on each day on which you write, without a model. It gets into a prompt only once it is at least 97% certain that it comes true more often than the same happens at other times, which takes 10 checks or more, and it goes when that is no longer so. What you write within an hour after a reminder or a report in the same chat does not count. A prompt has at most three for the next hours, each with "expected, not certain". An answer can then offer to prepare for it, but nothing is started for it.
+
+**What it costs.** At most 12 requests in a night to the model of `app.roles.memory`, and now and then one more to put a way of dreaming in other words. Answers and workers go first. Each request that fails or is cut off counts too. Checks of predictions cost none.
+
+**How it gets better.** Kuang dreams in several ways, called recipes. Those that bring more of use get more of the requests, and once it is nearly certain that one is worse, it gives way to a changed copy of the best.
+
+**Where you see it.** The Loops page says what the last night has brought, or why there was nothing. Folded in below are what became of each dream, the predictions with how often they came true, the recipes with their record, and the last changes of both with Undo. `/loops` and `kuang loops` say it in two lines, and `/loops` of the API has all of it. `kuang night` dreams at once.
+
+**How to turn it off.** What is there stays until you delete it. With `[app.checks] answers = false` Kuang only makes predictions, because it would not find out whether a memory was of use.
 
 ```toml
 [app.evolution]
@@ -194,17 +205,25 @@ When the wording of a question changes, through a new version or a file of your 
 
 ### Measuring your models
 
-These commands send many requests, and first say how much there is to do.
+These commands send many requests, which can be too much for a small server. So each says before it starts how many it sends at most, and ends when they are used up. Press Ctrl+C if that is too many, and begin with few:
+
+```sh
+kuang --config config.toml eval checks --question claimed_task --limit 5
+kuang --config eval.toml eval tasks --task question --task read --repeat 1 --limit 20
+```
+
+For `eval checks`, `--limit` is the number of examples of each question, and for `eval tasks` that of all requests. In full:
 
 ```sh
 kuang --config config.toml eval checks
 kuang --config eval.toml eval tasks --checks both
 kuang --config eval.toml eval tasks --memory both
+kuang --config eval.toml eval tasks --dreaming both
 ```
 
 The first counts how often each judge is right about the examples that come with Kuang, which a language model has written, and about the checks that you have marked. Some of the examples are about what is worth learning, such as whether a fact is about you and will last; these questions have no thresholds. Where Kuang runs as a service, it prints the command that reaches the data of that.
 
-The second lets the model do nineteen small tasks, with and without checks, and counts how many it gets right. The third does the same with and without memories and skills; four of the tasks need memory, so they are expected to fail without. Your own memories are not used. Both need no data and do not run as root, so beside a service give them a configuration of your own, with a key that you can read:
+The second lets the model do twenty-two small tasks, with and without checks, and counts how many it gets right. The third does the same with and without memories and skills; seven of the tasks need memory, so they are expected to fail without. The fourth does three tasks after one or two nights of dreams and without any, to see whether dreams help; they can be done without, because each memory that they take is there. Your own memories are not used. All but the first need no data and do not run as root, so beside a service give them a configuration of your own, with a key that you can read:
 
 ```toml
 [app]
